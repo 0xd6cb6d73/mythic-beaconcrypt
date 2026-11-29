@@ -261,11 +261,14 @@ func (e *Engine) perform(ctx context.Context, request wire.Request) (wire.Respon
 		}
 		profileRef := uuid.NewString()
 		e.data.Profiles[profileRef] = profile{OperationID: request.OperationScopeID}
+		// Version 2 adds the ML-DSA-65 key that Beaconcrypt 0.7 beacons pin to
+		// authenticate registration responses.
 		material, _ := json.Marshal(struct {
-			Version         int    `json:"version"`
-			ServerKID       string `json:"server_kid"`
-			ServerPublicKey []byte `json:"server_public_key"`
-		}{1, strconv.FormatUint(e.config.ServerKID, 10), e.data.IdentityPK})
+			Version              int    `json:"version"`
+			ServerKID            string `json:"server_kid"`
+			ServerPublicKey      []byte `json:"server_public_key"`
+			ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
+		}{2, strconv.FormatUint(e.config.ServerKID, 10), e.data.IdentityPK, e.data.MLDSAPK})
 		enc, dec := bytes.Clone(material), bytes.Clone(material)
 		response.ProfileRef, response.Namespace, response.StateID = profileRef, e.key.Namespace, e.key.StateID
 		response.AgentConfig, response.EncKey, response.DecKey = material, &enc, &dec

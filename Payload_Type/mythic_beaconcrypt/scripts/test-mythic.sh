@@ -70,14 +70,14 @@ mkdir "$stage/bin"
 )
 "$module_root/scripts/go.sh" build -mod=readonly -buildvcs=false -trimpath \
     -o "$stage/bin/mythic-beaconcrypt" .
-native_version=$(cd -- "$module_root" && go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt)
+native_version=$(cd -- "$module_root" && go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt/go)
 
 # Only the temporary test module imports the native client. Its dependency
 # version must match the production provider and its checked native archive.
 cp -- "$test_source" "$server_source/server_integration_test.go"
 (
     cd -- "$server_source"
-    go mod edit -require="github.com/0xd6cb6d73/beaconcrypt@$native_version"
+    go mod edit -require="github.com/0xd6cb6d73/beaconcrypt/go@$native_version"
     go mod tidy
 )
 

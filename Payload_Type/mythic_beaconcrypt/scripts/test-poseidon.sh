@@ -60,11 +60,11 @@ native_matches() {
 
 # The provider under test uses its normal ignored native cache. External source
 # checkouts are only archived; a matching Poseidon native cache is read as-is.
-native_version=$(cd -- "$module_root" && go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt)
+native_version=$(cd -- "$module_root" && go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt/go)
 provider_native="$module_root/.build/native-target"
 # Validate the pinned release checksum even when the module version is unchanged.
 "$module_root/scripts/build-native.sh"
-poseidon_native_version=$(cd -- "$poseidon_module/poseidon/agent_code" && go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt)
+poseidon_native_version=$(cd -- "$poseidon_module/poseidon/agent_code" && go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt/go)
 poseidon_native_cache=${POSEIDON_BEACONCRYPT_NATIVE_TARGET:-"$poseidon_source/Payload_Type/poseidon/.build/beaconcrypt-native-target"}
 [[ "$poseidon_native_cache" == /* ]] || fail 'POSEIDON_BEACONCRYPT_NATIVE_TARGET must be an absolute path.'
 poseidon_native_triple=x86_64-unknown-linux-gnu
@@ -94,7 +94,7 @@ cp -- "$repository_root/integration/mythic/server_integration_test.go" "$server_
 cp -- "$repository_root/integration/poseidon/poseidon_integration_test.go" "$server_source/poseidon_integration_test.go"
 (
     cd -- "$server_source"
-    go mod edit -require="github.com/0xd6cb6d73/beaconcrypt@$native_version"
+    go mod edit -require="github.com/0xd6cb6d73/beaconcrypt/go@$native_version"
     go mod tidy
 )
 export MYTHIC_TEST_SERVER_BINARY="$stage/bin/mythic_server"

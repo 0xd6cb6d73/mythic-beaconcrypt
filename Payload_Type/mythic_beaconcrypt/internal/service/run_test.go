@@ -366,8 +366,9 @@ func (*lifecycleFactory) SenderKeyID([]byte) (uint64, error) {
 
 type lifecycleNative struct{}
 
-func (lifecycleNative) IdentityPK() ([]byte, error) { return []byte("test-public-key"), nil }
-func (lifecycleNative) Export() ([]byte, error)     { return []byte("test-native-checkpoint"), nil }
+func (lifecycleNative) IdentityPK() ([]byte, error)     { return []byte("test-public-key"), nil }
+func (lifecycleNative) MLDSAPublicKey() ([]byte, error) { return []byte("test-mldsa-key"), nil }
+func (lifecycleNative) Export() ([]byte, error)         { return []byte("test-native-checkpoint"), nil }
 func (lifecycleNative) Register([]byte, []byte) (engine.Registration, error) {
 	return engine.Registration{}, errors.New("not a protocol test")
 }

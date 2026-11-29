@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 )
 
 func TestNativeCompleteFrameLimitRoundTripAndOversizeRecovery(t *testing.T) {

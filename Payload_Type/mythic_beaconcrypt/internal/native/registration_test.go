@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 )
 
 func TestRegistrationPreflightAcceptsCBORStructureWithoutAuthenticating(t *testing.T) {
@@ -29,13 +29,14 @@ func TestRegistrationPreflightRejectsMalformedFields(t *testing.T) {
 		"trailing":         append(bytes.Clone(valid), 0),
 		"second message":   append(bytes.Clone(valid), valid...),
 		"wrong version":    append([]byte{0x86, 2}, valid[2:]...),
-		"wrong kind":       append([]byte{0x86, 1, 1}, valid[3:]...),
+		"pre-0.7 version":  append([]byte{0x86, 1}, valid[2:]...),
+		"wrong kind":       append([]byte{0x86, 3, 1}, valid[3:]...),
 		"wrong fields":     append([]byte{0x85}, valid[1:]...),
 		"indefinite array": append([]byte{0x9f}, valid[1:]...),
-		"nonminimal bytes": append([]byte{0x86, 1, 0, 0x59, 0, 33}, valid[5:]...),
-		"text field":       append([]byte{0x86, 1, 0, 0x78, 33}, valid[5:]...),
-		"indefinite bytes": append([]byte{0x86, 1, 0, 0x5f}, valid[5:]...),
-		"huge byte length": {0x86, 1, 0, 0x5b, 255, 255, 255, 255, 255, 255, 255, 255},
+		"nonminimal bytes": append([]byte{0x86, 3, 0, 0x59, 0, 33}, valid[5:]...),
+		"text field":       append([]byte{0x86, 3, 0, 0x78, 33}, valid[5:]...),
+		"indefinite bytes": append([]byte{0x86, 3, 0, 0x5f}, valid[5:]...),
+		"huge byte length": {0x86, 3, 0, 0x5b, 255, 255, 255, 255, 255, 255, 255, 255},
 	}
 	for field, name := range []string{"identity", "prekey", "one-time", "pqkey"} {
 		inputs[name+" length"] = changeRegistrationField(t, valid, field, func(value []byte) []byte { return value[:len(value)-1] })
@@ -71,7 +72,11 @@ func TestNativeMalformedRegistrationLeavesCheckpointUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := beaconcrypt.NewBeacon(0, identity)
+	mldsaKey, err := server.MLDSAPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := beaconcrypt.NewBeacon(0, identity, mldsaKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +131,7 @@ func FuzzRegistrationPreflight(f *testing.F) {
 func registrationFrame(fields int) []byte {
 	values := [4][]byte{make([]byte, 33), make([]byte, 98), make([]byte, 98), make([]byte, 1249)}
 	values[0][0], values[1][64], values[1][65], values[2][64], values[2][65], values[3][64] = 1, 4, 0x80, 4, 0x81, 3
-	encoded := []byte{0x86, 1, 0}
+	encoded := []byte{0x86, 3, 0}
 	for _, value := range values[:fields] {
 		encoded = appendCBORArgument(encoded, 2, uint64(len(value)))
 		encoded = append(encoded, value...)

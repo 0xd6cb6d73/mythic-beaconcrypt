@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/engine"
 )
 
@@ -133,7 +133,11 @@ func registerClient(t *testing.T, server engine.Native, initial []byte) (*beacon
 	if err != nil {
 		t.Fatal(err)
 	}
-	beacon, err := beaconcrypt.NewBeacon(0, pk)
+	mldsaKey, err := server.MLDSAPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beacon, err := beaconcrypt.NewBeacon(0, pk, mldsaKey)
 	if err != nil {
 		t.Fatal(err)
 	}

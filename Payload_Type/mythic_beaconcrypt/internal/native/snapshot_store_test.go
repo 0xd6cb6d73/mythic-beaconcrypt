@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/engine"
 )
 
@@ -154,7 +154,11 @@ func TestCallerSnapshotStoreFailedCASSuppressesOutputAndPoisonsOwner(t *testing.
 					if err != nil {
 						t.Fatal(err)
 					}
-					candidate, err := beaconcrypt.NewBeacon(0, publicKey)
+					mldsaKey, err := server.MLDSAPublicKey()
+					if err != nil {
+						t.Fatal(err)
+					}
+					candidate, err := beaconcrypt.NewBeacon(0, publicKey, mldsaKey)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -191,7 +195,13 @@ func TestCallerSnapshotStoreFailedCASSuppressesOutputAndPoisonsOwner(t *testing.
 						t.Fatal("registration reply escaped a failed CAS")
 					}
 				}
-				requireCallerPersistenceStatus(t, err, beaconcrypt.StatusStaleGeneration)
+				// A callback error may follow a durable write, so 0.7 reports it as an
+				// unknown commit outcome rather than a comparison conflict.
+				want := beaconcrypt.StatusCommitUnknown
+				if failure == "mismatch" {
+					want = beaconcrypt.StatusStaleGeneration
+				}
+				requireCallerPersistenceStatus(t, err, want)
 				if failure == "unavailable" && !errors.Is(err, cause) {
 					t.Fatalf("callback error lost its cause: %v", err)
 				}
@@ -226,7 +236,7 @@ func TestCallerSnapshotStoreLostWriteAcknowledgementConsumesWithoutResultJournal
 			} else {
 				output, err = server.EncryptAndUpdate(keyID, []byte("accepted but not delivered"))
 			}
-			requireCallerPersistenceStatus(t, err, beaconcrypt.StatusStaleGeneration)
+			requireCallerPersistenceStatus(t, err, beaconcrypt.StatusCommitUnknown)
 			if output != nil || !errors.Is(err, cause) || !server.IsPoisoned() {
 				t.Fatalf("ambiguous commit exposed a result or live owner: %v", err)
 			}
@@ -281,7 +291,7 @@ func TestCallerSnapshotStoreRestoreFencesPreviousOwner(t *testing.T) {
 func callerStoredPair(t *testing.T) (*beaconcrypt.Server, *beaconcrypt.Beacon, uint64, *callerSnapshotStore) {
 	t.Helper()
 	store := &callerSnapshotStore{}
-	server, err := beaconcrypt.NewServerWithStore(0, nil, store)
+	server, err := beaconcrypt.NewServerWithStore(0, nil, nil, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +300,11 @@ func callerStoredPair(t *testing.T) (*beaconcrypt.Server, *beaconcrypt.Beacon, u
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := beaconcrypt.NewBeacon(0, publicKey)
+	mldsaKey, err := server.MLDSAPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := beaconcrypt.NewBeacon(0, publicKey, mldsaKey)
 	if err != nil {
 		t.Fatal(err)
 	}

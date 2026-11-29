@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/engine"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
 	"github.com/google/uuid"
@@ -24,19 +24,20 @@ func TestEngineNativeProtocolAndDurableRecovery(t *testing.T) {
 	profile := owner.Handle(ctx, profileRequest)
 	requireIntegrationReply(t, profileRequest, profile)
 	var material struct {
-		Version         int    `json:"version"`
-		ServerKID       string `json:"server_kid"`
-		ServerPublicKey []byte `json:"server_public_key"`
+		Version              int    `json:"version"`
+		ServerKID            string `json:"server_kid"`
+		ServerPublicKey      []byte `json:"server_public_key"`
+		ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
 	}
-	if err := json.Unmarshal(profile.AgentConfig, &material); err != nil || material.Version != 1 {
+	if err := json.Unmarshal(profile.AgentConfig, &material); err != nil || material.Version != 2 {
 		t.Fatalf("profile build material: %v", err)
 	}
 	serverKID, err := strconv.ParseUint(material.ServerKID, 10, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, firstSession := beginIntegrationSession(t, owner, profile, serverKID, material.ServerPublicKey)
-	second, secondSession := beginIntegrationSession(t, owner, profile, serverKID, material.ServerPublicKey)
+	first, firstSession := beginIntegrationSession(t, owner, profile, serverKID, material.ServerPublicKey, material.ServerMLDSAPublicKey)
+	second, secondSession := beginIntegrationSession(t, owner, profile, serverKID, material.ServerPublicKey, material.ServerMLDSAPublicKey)
 	message := []byte{0, 255, 128, '\n', '{', '}'}
 	ciphertext, err := second.EncryptToServer(message)
 	if err != nil {
@@ -255,8 +256,9 @@ func nativeIntegrationFixture(t *testing.T) (*engine.Engine, *integrationStore, 
 	profile := owner.Handle(context.Background(), request)
 	requireIntegrationReply(t, request, profile)
 	var material struct {
-		ServerKID       string `json:"server_kid"`
-		ServerPublicKey []byte `json:"server_public_key"`
+		ServerKID            string `json:"server_kid"`
+		ServerPublicKey      []byte `json:"server_public_key"`
+		ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
 	}
 	if err := json.Unmarshal(profile.AgentConfig, &material); err != nil {
 		t.Fatal(err)
@@ -265,7 +267,7 @@ func nativeIntegrationFixture(t *testing.T) (*engine.Engine, *integrationStore, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, session := beginIntegrationSession(t, owner, profile, serverKID, material.ServerPublicKey)
+	client, session := beginIntegrationSession(t, owner, profile, serverKID, material.ServerPublicKey, material.ServerMLDSAPublicKey)
 	return owner, store, client, profile, session
 }
 
@@ -300,14 +302,14 @@ func requireIntegrationReply(t *testing.T, request wire.Request, reply wire.Resp
 	}
 }
 
-func beginIntegrationSession(t *testing.T, owner *engine.Engine, profile wire.Response, serverKID uint64, publicKey []byte) (*beaconcrypt.Beacon, wire.Response) {
+func beginIntegrationSession(t *testing.T, owner *engine.Engine, profile wire.Response, serverKID uint64, publicKey, mldsaKey []byte) (*beaconcrypt.Beacon, wire.Response) {
 	t.Helper()
-	return beginIntegrationSessionWithScheme(t, owner, profile, serverKID, publicKey, engine.Scheme)
+	return beginIntegrationSessionWithScheme(t, owner, profile, serverKID, publicKey, mldsaKey, engine.Scheme)
 }
 
-func beginIntegrationSessionWithScheme(t *testing.T, owner *engine.Engine, profile wire.Response, serverKID uint64, publicKey []byte, scheme string) (*beaconcrypt.Beacon, wire.Response) {
+func beginIntegrationSessionWithScheme(t *testing.T, owner *engine.Engine, profile wire.Response, serverKID uint64, publicKey, mldsaKey []byte, scheme string) (*beaconcrypt.Beacon, wire.Response) {
 	t.Helper()
-	client, err := beaconcrypt.NewBeacon(serverKID, publicKey)
+	client, err := beaconcrypt.NewBeacon(serverKID, publicKey, mldsaKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,8 +466,9 @@ func TestEngineNativeBackendAliasesUseTheSameProtocolAndIdentity(t *testing.T) {
 				t.Fatal("alias changed the server identity")
 			}
 			var material struct {
-				ServerKID       string `json:"server_kid"`
-				ServerPublicKey []byte `json:"server_public_key"`
+				ServerKID            string `json:"server_kid"`
+				ServerPublicKey      []byte `json:"server_public_key"`
+				ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
 			}
 			if err := json.Unmarshal(profile.AgentConfig, &material); err != nil {
 				t.Fatal(err)
@@ -474,7 +477,7 @@ func TestEngineNativeBackendAliasesUseTheSameProtocolAndIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			client, session := beginIntegrationSessionWithScheme(t, owner, profile, serverKID, material.ServerPublicKey, scheme)
+			client, session := beginIntegrationSessionWithScheme(t, owner, profile, serverKID, material.ServerPublicKey, material.ServerMLDSAPublicKey, scheme)
 			plaintext := []byte("same Beaconcrypt wire protocol for " + scheme)
 			ciphertext, err := client.EncryptToServer(plaintext)
 			if err != nil {

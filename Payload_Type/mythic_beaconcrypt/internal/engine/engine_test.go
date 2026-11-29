@@ -124,7 +124,7 @@ func (s *memoryStore) LookupResult(_ context.Context, r wire.LookupResultRequest
 }
 
 type fakeState struct {
-	PublicKey                    []byte
+	PublicKey, MLDSAPublicKey    []byte
 	Generation, Counter, NextKID uint64
 }
 type fakeFactory struct {
@@ -149,7 +149,7 @@ type fakeNative struct {
 
 func (f *fakeFactory) New(_ uint64) (Native, error) {
 	f.newCalls++
-	return &fakeNative{f: f, state: fakeState{PublicKey: []byte("stable-test-public-key"), NextKID: 10}}, nil
+	return &fakeNative{f: f, state: fakeState{PublicKey: []byte("stable-test-public-key"), MLDSAPublicKey: []byte("stable-test-mldsa-key"), NextKID: 10}}, nil
 }
 func (f *fakeFactory) Restore(b []byte) (Native, error) {
 	f.restoreCalls++
@@ -168,6 +168,9 @@ func (f *fakeFactory) SenderKeyID(b []byte) (uint64, error) {
 	return strconv.ParseUint(head, 10, 64)
 }
 func (n *fakeNative) IdentityPK() ([]byte, error) { return bytes.Clone(n.state.PublicKey), nil }
+func (n *fakeNative) MLDSAPublicKey() ([]byte, error) {
+	return bytes.Clone(n.state.MLDSAPublicKey), nil
+}
 func (n *fakeNative) Register(_, initial []byte) (Registration, error) {
 	n.f.registerCalls++
 	n.f.initial = bytes.Clone(initial)
@@ -305,8 +308,9 @@ func TestProfileStagingAndScopedIdempotentResult(t *testing.T) {
 		Version   int    `json:"version"`
 		ServerKID string `json:"server_kid"`
 		PublicKey []byte `json:"server_public_key"`
+		MLDSAKey  []byte `json:"server_mldsa_public_key"`
 	}
-	if err := json.Unmarshal(p.AgentConfig, &material); err != nil || material.Version != 1 || material.ServerKID != "0" || !bytes.Equal(material.PublicKey, []byte("stable-test-public-key")) {
+	if err := json.Unmarshal(p.AgentConfig, &material); err != nil || material.Version != 2 || material.ServerKID != "0" || !bytes.Equal(material.PublicKey, []byte("stable-test-public-key")) || !bytes.Equal(material.MLDSAKey, []byte("stable-test-mldsa-key")) {
 		t.Fatalf("invalid build material %s %v", p.AgentConfig, err)
 	}
 	if p.EncKey == nil || p.DecKey == nil || !bytes.Equal(*p.EncKey, p.AgentConfig) || !bytes.Equal(*p.DecKey, p.AgentConfig) {
@@ -761,12 +765,23 @@ func TestStagingRetryAndOperationClaims(t *testing.T) {
 }
 
 func TestRestoreRejectsIdentityMetadataMismatch(t *testing.T) {
+	for name, corrupt := range map[string]func(*ownerData){
+		"identity":        func(data *ownerData) { data.IdentityPK = []byte("wrong-public-key") },
+		"mldsa":           func(data *ownerData) { data.MLDSAPK = []byte("wrong-mldsa-key") },
+		"missing mldsa":   func(data *ownerData) { data.MLDSAPK = nil },
+		"pre-0.7 version": func(data *ownerData) { data.Version = 1 },
+	} {
+		t.Run(name, func(t *testing.T) { testRestoreRejectsMetadata(t, corrupt) })
+	}
+}
+
+func testRestoreRejectsMetadata(t *testing.T, corrupt func(*ownerData)) {
 	e, f, store := testEngine(t, Config{})
 	e.Close()
 	store.mu.Lock()
 	var data ownerData
 	_ = json.Unmarshal(store.state.ProviderJSON, &data)
-	data.IdentityPK = []byte("wrong-public-key")
+	corrupt(&data)
 	store.state.ProviderJSON, _ = json.Marshal(data)
 	store.mu.Unlock()
 	other, err := New(Config{}, f, store)

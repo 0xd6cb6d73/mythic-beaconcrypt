@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 )
 
 var ErrInvalidFrame = errors.New("invalid Beaconcrypt frame")

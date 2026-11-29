@@ -26,6 +26,7 @@ type Update struct {
 
 type Native interface {
 	IdentityPK() ([]byte, error)
+	MLDSAPublicKey() ([]byte, error)
 	Register(registration, initial []byte) (Registration, error)
 	Encrypt(keyID uint64, plaintext []byte) (Update, error)
 	Decrypt(ciphertext []byte) (Update, error)

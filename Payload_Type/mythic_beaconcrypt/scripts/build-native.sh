@@ -14,7 +14,7 @@ case "$host_os/$host_arch" in
     linux/arm64) rust_target=aarch64-unknown-linux-gnu ;;
     *) printf 'Unsupported Beaconcrypt provider target: %s/%s; expected linux/amd64 or linux/arm64.\n' "$host_os" "$host_arch" >&2; exit 1 ;;
 esac
-module_version=$(go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt)
+module_version=$(go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt/go)
 asset_name=
 expected_sha=
 while read -r version target asset digest extra; do

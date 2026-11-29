@@ -1,5 +1,5 @@
-github.com/0xd6cb6d73/beaconcrypt v0.6.1 h1:1NLm4VsHwawsfVJFr4KeX4MgVuD3Q+eJE5nxqhGCahA=
-github.com/0xd6cb6d73/beaconcrypt v0.6.1/go.mod h1:W/Uv/e/T+NSPvkHW1jaFs3WgarAgQA9GLYveiGgcU94=
+github.com/0xd6cb6d73/beaconcrypt/go v0.7.3 h1:ODiez8RDCvtLeHUd4tNNHTFZxalFrD1t30ekgFNfO38=
+github.com/0xd6cb6d73/beaconcrypt/go v0.7.3/go.mod h1:8kQOO6OcC6w8pX17WEdx0qmvKWMKbTRCxZ3K1ALU5eU=
 github.com/MythicMeta/MythicContainer v1.7.0-rc5 h1:2oUOdfHGZ7+1+mSWi5p4fowTiajbYzcpY3HDikkaDEg=
 github.com/MythicMeta/MythicContainer v1.7.0-rc5/go.mod h1:bHB40wZf9txJKNc2x5H5g+3CJ2NCJlT9t5zCZBbVXYE=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=

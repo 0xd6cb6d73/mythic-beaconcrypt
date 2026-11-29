@@ -6,9 +6,13 @@ this provider's `main` branch. The Mythic server also uses its `crypto-shim` bra
 The Poseidon integration targets Mythic 4.0 beta with the generic crypto provider
 extension from Mythic's `crypto-shim` branch. It adds an opt-in Beaconcrypt client to
 Poseidon; the existing AES builds keep their normal configuration.
-The provider and integration-test client use Beaconcrypt v0.6.1. The external
-Poseidon checkout pins v0.6.0 for both client backends; v0.6.0 and v0.6.1 share
-the CBOR wire format. Older v0.5.2 wire messages are incompatible.
+The provider and integration-test client use Beaconcrypt v0.7.3 from the
+`github.com/0xd6cb6d73/beaconcrypt/go` module. The external Poseidon checkout must
+pin the same module path at v0.7.x for both client backends and read version 2 build
+material, passing `server_mldsa_public_key` to `NewBeacon`. v0.7 registration
+(wire version 3) is incompatible with v0.6.x agents. The WASM backend's
+`beaconcrypt.wasm` guest is not in the Go module; download it from the matching
+Beaconcrypt GitHub release.
 
 Install the Poseidon checkout being tested and enable its local build context.
 This exercises that source rather than a published image. From your Mythic

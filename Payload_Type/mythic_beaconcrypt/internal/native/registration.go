@@ -4,17 +4,17 @@ import (
 	"bytes"
 	"errors"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 )
 
 var ErrInvalidRegistration = errors.New("invalid Beaconcrypt registration")
 
 // validateRegistration admits the pinned deterministic CBOR InitKex array
-// [1, 0, identityKey, preKey, oneTimeKey, pqKey] before entering the stateful
+// [3, 0, identityKey, preKey, oneTimeKey, pqKey] before entering the stateful
 // native call. Field lengths come from transport.cddl; algorithm/role tags come
 // from pqxdh.rs. Signature, public-key, and freshness checks remain native.
 func validateRegistration(encoded []byte) error {
-	if len(encoded) > beaconcrypt.MaxMessageSize || !bytes.HasPrefix(encoded, []byte{0x86, 1, 0}) {
+	if len(encoded) > beaconcrypt.MaxMessageSize || !bytes.HasPrefix(encoded, []byte{0x86, 3, 0}) {
 		return ErrInvalidRegistration
 	}
 	input := cborInput(encoded[3:])

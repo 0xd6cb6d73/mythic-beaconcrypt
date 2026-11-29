@@ -49,11 +49,16 @@ type requestIndex struct {
 	SessionRef  string `json:"session_ref,omitempty"`
 }
 
+// ownerDataVersion 2 adds the Beaconcrypt 0.7 ML-DSA-65 key. Version 1 owners
+// hold pre-0.7 checkpoints, which Beaconcrypt rejects without migration.
+const ownerDataVersion = 2
+
 type ownerData struct {
 	Version     int                     `json:"version"`
 	OperationID int                     `json:"operation_id,omitempty"`
 	ServerKID   uint64                  `json:"server_kid"`
 	IdentityPK  []byte                  `json:"identity_pk"`
+	MLDSAPK     []byte                  `json:"mldsa_pk"`
 	Profiles    map[string]profile      `json:"profiles"`
 	Sessions    map[string]session      `json:"sessions"`
 	Requests    map[string]requestIndex `json:"requests"`
@@ -207,6 +212,10 @@ func (e *Engine) activate(ctx context.Context, provision bool) error {
 	if err != nil || !bytes.Equal(publicKey, data.IdentityPK) {
 		return errors.New("restored server identity does not match owner metadata")
 	}
+	mldsaKey, err := native.MLDSAPublicKey()
+	if err != nil || !bytes.Equal(mldsaKey, data.MLDSAPK) {
+		return errors.New("restored server ML-DSA key does not match owner metadata")
+	}
 	checkpoint, err := native.Export()
 	if err != nil || len(checkpoint) == 0 || len(checkpoint) > wire.MaxStateBlobBytes {
 		return errors.New("cannot export activated owner checkpoint")
@@ -247,11 +256,15 @@ func (e *Engine) initialize(ctx context.Context) (wire.StoredState, error) {
 	if err != nil || len(publicKey) == 0 {
 		return wire.StoredState{}, errors.New("cannot obtain server identity")
 	}
+	mldsaKey, err := native.MLDSAPublicKey()
+	if err != nil || len(mldsaKey) == 0 {
+		return wire.StoredState{}, errors.New("cannot obtain server ML-DSA key")
+	}
 	checkpoint, err := native.Export()
 	if err != nil || len(checkpoint) == 0 || len(checkpoint) > wire.MaxStateBlobBytes {
 		return wire.StoredState{}, errors.New("cannot export new server identity")
 	}
-	data := ownerData{Version: 1, OperationID: e.campaignID, ServerKID: e.config.ServerKID, IdentityPK: publicKey, Profiles: map[string]profile{}, Sessions: map[string]session{}, Requests: map[string]requestIndex{}}
+	data := ownerData{Version: ownerDataVersion, OperationID: e.campaignID, ServerKID: e.config.ServerKID, IdentityPK: publicKey, MLDSAPK: mldsaKey, Profiles: map[string]profile{}, Sessions: map[string]session{}, Requests: map[string]requestIndex{}}
 	metadata, err := json.Marshal(data)
 	if err != nil {
 		return wire.StoredState{}, err
@@ -267,7 +280,7 @@ func (e *Engine) initialize(ctx context.Context) (wire.StoredState, error) {
 
 func (e *Engine) decodeData(raw json.RawMessage) (ownerData, error) {
 	var data ownerData
-	if len(raw) == 0 || len(raw) > wire.MaxProviderJSONBytes || json.Unmarshal(raw, &data) != nil || data.Version != 1 || data.ServerKID != e.config.ServerKID || len(data.IdentityPK) == 0 || data.Profiles == nil || data.Sessions == nil || data.Requests == nil {
+	if len(raw) == 0 || len(raw) > wire.MaxProviderJSONBytes || json.Unmarshal(raw, &data) != nil || data.Version != ownerDataVersion || data.ServerKID != e.config.ServerKID || len(data.IdentityPK) == 0 || len(data.MLDSAPK) == 0 || data.Profiles == nil || data.Sessions == nil || data.Requests == nil {
 		return data, errors.New("invalid provider owner metadata")
 	}
 	if data.OperationID != e.campaignID {

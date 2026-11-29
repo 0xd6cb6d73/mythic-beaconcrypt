@@ -68,6 +68,7 @@ func (f *campaignFactory) New(kid uint64) (Native, error) {
 	native, err := (&fakeFactory{}).New(kid)
 	if err == nil {
 		native.(*fakeNative).state.PublicKey = identity
+		native.(*fakeNative).state.MLDSAPublicKey = append([]byte("mldsa-"), identity...)
 	}
 	return native, err
 }

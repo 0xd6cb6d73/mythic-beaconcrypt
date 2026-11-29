@@ -32,9 +32,11 @@ When deliberately adopting a template update, first copy the changed scaffold wi
 - Mythic's generic crypto-provider API v1 on `crypto-shim`, using plain JSON RPC and ordinary Mythic authorization-context headers.
 - Mythic `crypto-shim` with request-scoped container identity. Storage uses Mythic's standard serial RPC dispatch. Earlier MAC-envelope revisions are incompatible with this wire format.
 - MythicContainer's [`Mythic-v4.0.0` branch](https://github.com/MythicMeta/MythicContainer/tree/Mythic-v4.0.0), reviewed at `a4c7e05f17b02e86820cc92ca425095bbe3b19be`; consuming-container wire version `v1.5.0`.
-- Beaconcrypt `v0.6.1`, tag commit `0c629b1c0af4139b77551da30d39e18b0e77698d`, pinned in `go.mod` and the matching native archive.
+- Beaconcrypt `v0.7.3`, Go module `github.com/0xd6cb6d73/beaconcrypt/go` at tag commit `427679a8bf8a32211d176bcef580dc5e68420b89`, pinned in `go.mod` and the matching native archive.
 
-Beaconcrypt v0.6.1 retains v0.6.0's CBOR wire format and binary version-2 snapshots. This provider uses the native CGO backend and verified Linux release archives.
+Beaconcrypt v0.7.3 moves the Go binding to the `/go` module path and adds a mandatory server ML-DSA-65 signature to registration responses. Registration uses CBOR wire version 3; data frames keep wire version 1. Snapshots use binary version 4, and the library rejects version 1–3 snapshots without migration. This provider uses the native CGO backend and verified Linux release archives.
+
+Upgrading from v0.6.x is a clean break. A provider running v0.7.3 cannot restore campaign state written by v0.6.x: activation fails closed with an invalid-checkpoint or owner-metadata error, and no new identity is generated in its place. Existing v0.6.x agents cannot register with or talk to the new server identity. Retire old campaign state, then rebuild agents from freshly prepared profiles, whose build material now carries the server's ML-DSA-65 public key (see [Existing agent protocol](#existing-agent-protocol)).
 
 Beaconcrypt v0.6.0 replaces Cap'n Proto transport serialization with deterministic CBOR. Upgrade the provider and rebuild Beaconcrypt agents together: v0.5.2 and v0.6.0 wire messages are incompatible. The native snapshot format is unchanged, but queued messages and retained replies can still contain the old wire format; drain outstanding exchanges before upgrading and reestablish old agents. Mythic continues to carry opaque provider bytes through the same API, framing, and storage schema. The integration defaults to the library's inclusive 32 MiB limit on complete encoded Beaconcrypt frames. Application data must leave room for authentication and CBOR framing; the native library rejects an oversized outgoing frame before advancing its ratchet.
 
@@ -127,7 +129,7 @@ The test environment needs a writable `/build`, matching Poseidon's normal
 builder. Full setup, installed-stack commands, and evidence/cleanup behavior are
 documented with the suites.
 
-## Persistence with Beaconcrypt v0.6.1
+## Persistence with Beaconcrypt v0.7.3
 
 The Go `SnapshotStore` interface was evaluated against Mythic's durable
 storage contract. `Load` returns the trusted current snapshot;
@@ -230,8 +232,10 @@ idempotency digest. A custom `BEACONCRYPT_PROVIDER_NAME` changes the middle comp
 Profile preparation returns JSON build material as opaque `agent_config` bytes, projected by Mythic as base64 `provider_config`:
 
 ```json
-{"version":1,"server_kid":"0","server_public_key":"<base64 public key>"}
+{"version":2,"server_kid":"0","server_public_key":"<base64 public key>","server_mldsa_public_key":"<base64 ML-DSA-65 public key>"}
 ```
+
+Version 2 adds `server_mldsa_public_key`, the 1,952-byte key that Beaconcrypt v0.7 beacons pin to authenticate the registration response; pass both keys to `NewBeacon`. Version 1 material, from v0.6.x providers, lacks this key and cannot be used with v0.7.
 
 The same JSON is returned in the optional `enc_key`/`dec_key` compatibility fields for builders that already consume the historical material shape. No private identity or ratchet checkpoint is included.
 

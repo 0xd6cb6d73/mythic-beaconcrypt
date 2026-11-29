@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/engine"
 )
 
 const (
-	UpstreamCommit  = "0c629b1c0af4139b77551da30d39e18b0e77698d"
-	UpstreamVersion = "0.6.1"
+	UpstreamCommit  = "427679a8bf8a32211d176bcef580dc5e68420b89"
+	UpstreamVersion = "0.7.3"
 )
 
 type Factory struct{}
@@ -31,7 +31,7 @@ func (Factory) New(serverKID uint64) (engine.Native, error) {
 func (Factory) Restore(checkpoint []byte) (engine.Native, error) {
 	previous, err := beaconcrypt.ParseSnapshotHead(checkpoint)
 	if err != nil {
-		return nil, fmt.Errorf("invalid Beaconcrypt v2 checkpoint: %w", err)
+		return nil, fmt.Errorf("invalid Beaconcrypt v4 checkpoint: %w", err)
 	}
 	handle, err := beaconcrypt.NewServerFromState(checkpoint)
 	if err != nil {
@@ -74,6 +74,8 @@ type server struct {
 }
 
 func (s *server) IdentityPK() ([]byte, error) { return s.handle.IdentityPK() }
+
+func (s *server) MLDSAPublicKey() ([]byte, error) { return s.handle.MLDSAPublicKey() }
 
 func (s *server) Register(registration, initial []byte) (engine.Registration, error) {
 	if err := validateRegistration(registration); err != nil {

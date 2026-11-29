@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt"
+	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 	"github.com/google/uuid"
 	"github.com/its-a-feature/Mythic/crypto/provider"
 	"github.com/its-a-feature/Mythic/database"
@@ -143,8 +143,8 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 		t.Fatal("builds in one campaign must share an owner while retaining distinct profiles")
 	}
 	payloadID, payloadUUID, c2Name := seedE2EPayload(t, db, operationID, operatorID, providerName, *keys.BindingID)
-	first := registerE2EClient(t, ctx, client, endpoint, c2Name, payloadUUID, kid, material.ServerPublicKey)
-	second := registerE2EClient(t, ctx, client, endpoint, c2Name, payloadUUID, kid, material.ServerPublicKey)
+	first := registerE2EClient(t, ctx, client, endpoint, c2Name, payloadUUID, kid, material)
+	second := registerE2EClient(t, ctx, client, endpoint, c2Name, payloadUUID, kid, material)
 	if first.callbackUUID == second.callbackUUID {
 		t.Fatal("independent clients shared a callback")
 	}
@@ -156,8 +156,8 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 		}
 	}
 	_, otherPayloadUUID, otherC2Name := seedE2EPayload(t, db, otherOperationID, operatorID, providerName, *otherKeys.BindingID)
-	otherFirst := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material.ServerPublicKey)
-	otherSecond := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material.ServerPublicKey)
+	otherFirst := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material)
+	otherSecond := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material)
 	otherBeforeFirstMessages := loadE2EState(t, db, providerName, otherProfile.namespace, otherProfile.stateID)
 	blob := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0, 255, 128, 1, '\n', '{', '}', 42}, 8192))
 	for i, tracking := range []string{"first poll", blob, "final poll before restart"} {
@@ -290,9 +290,9 @@ type e2eAgent struct {
 	checkinCiphertext, checkinResponse []byte
 }
 
-func registerE2EClient(t *testing.T, ctx context.Context, httpClient *http.Client, endpoint, c2, payload string, kid uint64, publicKey []byte) *e2eAgent {
+func registerE2EClient(t *testing.T, ctx context.Context, httpClient *http.Client, endpoint, c2, payload string, kid uint64, material e2eProfileMaterial) *e2eAgent {
 	t.Helper()
-	client, err := beaconcrypt.NewBeacon(kid, publicKey)
+	client, err := beaconcrypt.NewBeacon(kid, material.ServerPublicKey, material.ServerMLDSAPublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,9 +449,10 @@ func seedE2EPayload(t *testing.T, db *sqlx.DB, operationID, operatorID int, prov
 }
 
 type e2eProfileMaterial struct {
-	Version         int    `json:"version"`
-	ServerKID       string `json:"server_kid"`
-	ServerPublicKey []byte `json:"server_public_key"`
+	Version              int    `json:"version"`
+	ServerKID            string `json:"server_kid"`
+	ServerPublicKey      []byte `json:"server_public_key"`
+	ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
 }
 
 type e2eProfile struct {
@@ -467,7 +468,7 @@ func loadE2EProfile(t *testing.T, db *sqlx.DB, bindingID string) e2eProfile {
 	if err := db.QueryRow(`SELECT namespace,state_id,profile_ref,agent_config FROM crypto_provider_binding WHERE id=$1`, bindingID).Scan(&profile.namespace, &profile.stateID, &profile.profileRef, &material); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(material, &profile.material); err != nil || profile.material.Version != 1 {
+	if err := json.Unmarshal(material, &profile.material); err != nil || profile.material.Version != 2 {
 		t.Fatalf("invalid real profile material: %v", err)
 	}
 	var err error
