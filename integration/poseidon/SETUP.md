@@ -6,7 +6,7 @@ this provider's `main` branch. The Mythic server also uses its `crypto-shim` bra
 The Poseidon integration targets Mythic 4.0 beta with the generic crypto provider
 extension from Mythic's `crypto-shim` branch. It adds an opt-in Beaconcrypt client to
 Poseidon; the existing AES builds keep their normal configuration.
-The provider and integration-test client use Beaconcrypt v0.7.3 from the
+The provider and integration-test client use Beaconcrypt v0.7.4 from the
 `github.com/0xd6cb6d73/beaconcrypt/go` module. The external Poseidon checkout must
 pin the same module path at v0.7.x for both client backends and read version 2 build
 material, passing `server_mldsa_public_key` to `NewBeacon`. v0.7 registration

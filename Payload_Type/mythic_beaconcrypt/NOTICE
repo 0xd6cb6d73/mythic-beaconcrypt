@@ -30,7 +30,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-Beaconcrypt v0.7.3 (commit 427679a8bf8a32211d176bcef580dc5e68420b89)
+Beaconcrypt v0.7.4 (commit 89b717efccea8dd0da07b5a244e69ef5652a6b7d)
 includes the generated EverCBOR parser under the Apache License 2.0. The
 unmodified generated sources originate from EverParse v2026.08.21, commit
 1c9559ad1c59e1d2c511c7c4ac7cb1b162f59c3f. The license is reproduced in
