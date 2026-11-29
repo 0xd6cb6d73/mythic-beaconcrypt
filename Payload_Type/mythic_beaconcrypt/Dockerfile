@@ -1,4 +1,4 @@
-FROM golang:1.27.2-bookworm AS build
+FROM golang:1.27.4-trixie AS build
 RUN apt-get update && apt-get install --yes --no-install-recommends \
     ca-certificates curl build-essential \
     && rm -rf /var/lib/apt/lists/*
@@ -10,7 +10,7 @@ RUN ./scripts/build-native.sh
 COPY . .
 RUN ./scripts/go.sh build -buildvcs=false -trimpath -o /out/mythic-beaconcrypt .
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 \
     && rm -rf /var/lib/apt/lists/* \
     && touch /usr/local/bin/.env \
