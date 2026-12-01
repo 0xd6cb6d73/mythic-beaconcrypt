@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/0xd6cb6d73/ExampleContainers",
-  "commit": "3046b4ff2ad834774960bd4ae5ee35b8643cde50",
+  "commit": "f8ca7fc41aa999f936dc22610e12f524a78f674f",
   "module": "github.com/MythicMeta/ExampleContainers/Payload_Type/crypto_provider",
   "service_directory": "Payload_Type/crypto_provider",
   "local_service_directory": "Payload_Type/mythic_beaconcrypt",
@@ -10,8 +10,8 @@
     "internal/service/service.go": "83769021931633f79ead412ee4191511e65b5b89154322a63117cc69a7acc857",
     "internal/transport/amqp.go": "fe2aed9f7a3e5bb9a876e087411cf76d5664a2ec1cf4e21c61e844f59fa57c3f",
     "internal/transport/concurrent.go": "158d355e67271835fba8e2bba5ea273937ffacbb1f54602c7f21454d0dd22d09",
-    "internal/storage/client.go": "8801ab7bfe4d18cd7bf3c5481a6de7a437426788a113a2bbaa6cdf6ec6380247",
-    "internal/wire/contract.go": "faba436f86cab7763f7af239fea49cbfed784b06124cd8faa91447341d17d453",
-    "internal/wire/state_types.go": "b95d27a9393323b4d8e561fc534d4e56c91d08072784118ef88b333dc002c8ef"
+    "internal/storage/client.go": "d6882573b0834a4c9048ca63eefade812fd0ec5dcbea6f0a5278c61ec615e53e",
+    "internal/wire/contract.go": "e26d03eca4607b7a1a5ac517db8f6af622196cb04022683940cde50c3c7ede95",
+    "internal/wire/state_types.go": "8d54d7cbf680ef25d0bacb9e1115ab30bc6e272ddbfb9afe0600796e81f4c588"
   }
 }
