@@ -444,26 +444,6 @@ func TestAdapterCommitsReadsAsExpectationsAndRefusesUnreadWrites(t *testing.T) {
 	}
 }
 
-func TestSessionLimitRefusesRegistrationsAndCreatesNothing(t *testing.T) {
-	store := mythicstore.New()
-	e := testEngine(t, Config{ServerKID: 5, MaxSessions: 2}, store, &fakeFactory{})
-	profile := prepare(t, e, testOperation)
-	begin(t, e, profile)
-	begin(t, e, profile)
-	rows := len(store.Rows("beaconcrypt"))
-	requireFailure(t, e.Handle(context.Background(), beginRequest(profile, newFakeBeacon())), "capacity", wire.OutcomeRejected)
-	// Only the over-limit registration's replay marker was added.
-	if got := len(store.Rows("beaconcrypt")); got != rows+1 {
-		t.Fatalf("capacity refusal created rows: %d -> %d", rows, got)
-	}
-	requireFailure(t, e.Handle(context.Background(), beginRequest(profile, newFakeBeacon())), "capacity", wire.OutcomeRejected)
-	if got := len(store.Rows("beaconcrypt")); got != rows+1 {
-		t.Fatal("a registration after the limit consumed a marker")
-	}
-	// The limit applies per operation.
-	begin(t, e, prepare(t, e, testOperation+1))
-}
-
 func TestRowsAreFoundAgainAfterRestart(t *testing.T) {
 	store, factory := mythicstore.New(), &fakeFactory{}
 	first := testEngine(t, Config{}, store, factory)
@@ -575,7 +555,7 @@ func TestSealThatConsumesStateWithoutUsableOutputIsSaved(t *testing.T) {
 }
 
 func TestEngineConfiguration(t *testing.T) {
-	for _, config := range []Config{{Namespace: "bad namespace"}, {MaxSessions: -1}, {ResultRetentionSeconds: -1}} {
+	for _, config := range []Config{{Namespace: "bad namespace"}, {ResultRetentionSeconds: -1}} {
 		if _, err := New(config, &fakeFactory{}, mythicstore.New()); err == nil {
 			t.Fatalf("invalid configuration accepted: %+v", config)
 		}

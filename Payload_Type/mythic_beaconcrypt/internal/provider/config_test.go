@@ -23,7 +23,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.Service.Name != "beaconcrypt" || config.Service.RPCTimeout != 20*time.Second || config.Engine.Namespace != "beaconcrypt" || config.Engine.MaxSessions != 0 || config.Engine.ResultRetentionSeconds != 86400 || config.Service.Capabilities.MaxMessageBytes != 32<<20 {
+	if config.Service.Name != "beaconcrypt" || config.Service.RPCTimeout != 20*time.Second || config.Engine.Namespace != "beaconcrypt" || config.Engine.ResultRetentionSeconds != 86400 || config.Service.Capabilities.MaxMessageBytes != 32<<20 {
 		t.Fatalf("unexpected defaults: %#v", config)
 	}
 }
@@ -53,7 +53,7 @@ func TestLoadConfigEscapesBrokerCredentialsAndVirtualHost(t *testing.T) {
 func TestLoadConfigRejectsInvalidInputWithoutDisclosingSecrets(t *testing.T) {
 	for _, test := range []struct{ name, value string }{
 		{"RABBITMQ_URL", "amqps://user:secret@example.test"},
-		{"BEACONCRYPT_PROVIDER_NAME", "bad:name"}, {"BEACONCRYPT_PROVIDER_NAME", "bad name"}, {"RABBITMQ_URL", "https://user:secret@example.test"}, {"RABBITMQ_URL", "amqp:///missing-host"}, {"BEACONCRYPT_RPC_TIMEOUT", "999ms"}, {"BEACONCRYPT_RPC_TIMEOUT", "31s"}, {"BEACONCRYPT_RPC_TIMEOUT", "6m"}, {"BEACONCRYPT_RPC_TIMEOUT", "invalid"}, {"BEACONCRYPT_SERVER_KID", "-1"}, {"BEACONCRYPT_SERVER_KID", "18446744073709551616"}, {"BEACONCRYPT_MAX_SESSIONS", "invalid"}, {"BEACONCRYPT_MAX_SESSIONS", "0"}, {"BEACONCRYPT_MAX_SESSIONS", "-1"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "-1"},
+		{"BEACONCRYPT_PROVIDER_NAME", "bad:name"}, {"BEACONCRYPT_PROVIDER_NAME", "bad name"}, {"RABBITMQ_URL", "https://user:secret@example.test"}, {"RABBITMQ_URL", "amqp:///missing-host"}, {"BEACONCRYPT_RPC_TIMEOUT", "999ms"}, {"BEACONCRYPT_RPC_TIMEOUT", "31s"}, {"BEACONCRYPT_RPC_TIMEOUT", "6m"}, {"BEACONCRYPT_RPC_TIMEOUT", "invalid"}, {"BEACONCRYPT_SERVER_KID", "-1"}, {"BEACONCRYPT_SERVER_KID", "18446744073709551616"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "invalid"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "0"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "-1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			configEnvironment(t)
@@ -73,7 +73,7 @@ func TestLoadConfigOwnsBeaconcryptMetadataAndLimits(t *testing.T) {
 	configEnvironment(t)
 	overrides := map[string]string{
 		"BEACONCRYPT_PROVIDER_NAME": "custom-beaconcrypt", "BEACONCRYPT_RPC_TIMEOUT": "3s",
-		"BEACONCRYPT_SERVER_KID": "18446744073709551615", "BEACONCRYPT_NAMESPACE": "custom_namespace", "BEACONCRYPT_MAX_SESSIONS": "102", "BEACONCRYPT_RESULT_RETENTION_SECONDS": "3600",
+		"BEACONCRYPT_SERVER_KID": "18446744073709551615", "BEACONCRYPT_NAMESPACE": "custom_namespace", "BEACONCRYPT_RESULT_RETENTION_SECONDS": "3600",
 	}
 	for name, value := range overrides {
 		t.Setenv(name, value)
@@ -82,7 +82,7 @@ func TestLoadConfigOwnsBeaconcryptMetadataAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.Service.Name != "custom-beaconcrypt" || config.Service.RPCTimeout != 3*time.Second || config.Service.Version != Version || config.Service.Description != "Beaconcrypt cryptographic provider" || config.Engine.ServerKID != ^uint64(0) || config.Engine.Namespace != "custom_namespace" || config.Engine.MaxSessions != 102 || config.Engine.ResultRetentionSeconds != 3600 {
+	if config.Service.Name != "custom-beaconcrypt" || config.Service.RPCTimeout != 3*time.Second || config.Service.Version != Version || config.Service.Description != "Beaconcrypt cryptographic provider" || config.Engine.ServerKID != ^uint64(0) || config.Engine.Namespace != "custom_namespace" || config.Engine.ResultRetentionSeconds != 3600 {
 		t.Fatalf("Beaconcrypt configuration changed: %#v", config)
 	}
 	expected := wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"beaconcrypt", "Native", "WASM"}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: 32 << 20, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
@@ -98,6 +98,7 @@ func TestLoadConfigFixesMessageLimitAndIgnoresRemovedSettings(t *testing.T) {
 	t.Setenv("BEACONCRYPT_MAX_MESSAGE_BYTES", "8192")
 	t.Setenv("BEACONCRYPT_MAX_REQUESTS", "3")
 	t.Setenv("BEACONCRYPT_MAX_PROFILES", "invalid")
+	t.Setenv("BEACONCRYPT_MAX_SESSIONS", "invalid")
 	t.Setenv("BEACONCRYPT_STATE_ID", "invalid state")
 	config, err := LoadConfig()
 	if err != nil {

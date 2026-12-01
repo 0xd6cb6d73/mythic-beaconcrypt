@@ -3,7 +3,6 @@ package provider
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"strconv"
 
@@ -28,26 +27,11 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, errors.New("invalid BEACONCRYPT_SERVER_KID")
 	}
-	config := Config{Service: runtime, Engine: engine.Config{Namespace: env("BEACONCRYPT_NAMESPACE", "beaconcrypt"), ServerKID: kid}}
-	for _, limit := range []struct {
-		name     string
-		fallback int
-		target   *int
-	}{
-		// Zero, the default, leaves sessions per operation unlimited.
-		{"BEACONCRYPT_MAX_SESSIONS", 0, &config.Engine.MaxSessions},
-		{"BEACONCRYPT_RESULT_RETENTION_SECONDS", 86400, &config.Engine.ResultRetentionSeconds},
-	} {
-		value := limit.fallback
-		if raw := os.Getenv(limit.name); raw != "" {
-			parsed, err := strconv.Atoi(raw)
-			if err != nil || parsed <= 0 {
-				return Config{}, fmt.Errorf("%s must be a positive integer", limit.name)
-			}
-			value = parsed
-		}
-		*limit.target = value
+	retention, err := strconv.Atoi(env("BEACONCRYPT_RESULT_RETENTION_SECONDS", "86400"))
+	if err != nil || retention <= 0 {
+		return Config{}, errors.New("BEACONCRYPT_RESULT_RETENTION_SECONDS must be a positive integer")
 	}
+	config := Config{Service: runtime, Engine: engine.Config{Namespace: env("BEACONCRYPT_NAMESPACE", "beaconcrypt"), ServerKID: kid, ResultRetentionSeconds: retention}}
 	config.Service.Description = "Beaconcrypt cryptographic provider"
 	config.Service.Version = Version
 	config.Service.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: engine.SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: engine.MaxProviderMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}

@@ -76,10 +76,6 @@ type operation struct {
 	identityID string
 	identityPK []byte
 	mldsaPK    []byte
-	// full records that registration hit the session limit, so later
-	// registrations are refused before they consume a replay marker. It is not
-	// durable; after a restart the first registration over the limit sets it.
-	full bool
 }
 
 func New(config Config, factory Factory, store Store) (*Engine, error) {
@@ -95,8 +91,8 @@ func New(config Config, factory Factory, store Store) (*Engine, error) {
 	if config.ResultRetentionSeconds == 0 {
 		config.ResultRetentionSeconds = 86400
 	}
-	if config.MaxSessions < 0 || config.ResultRetentionSeconds < 1 {
-		return nil, errors.New("invalid provider limits")
+	if config.ResultRetentionSeconds < 1 {
+		return nil, errors.New("invalid result retention")
 	}
 	return &Engine{config: config, factory: factory, store: store, operations: map[int]*operation{}}, nil
 }
@@ -339,9 +335,6 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 	if err != nil || len(registration) == 0 {
 		return failure(request, "invalid_input", "invalid registration encoding", wire.OutcomeRejected)
 	}
-	if op.full {
-		return failure(request, "capacity", "session limit reached", wire.OutcomeRejected)
-	}
 	if err := e.ensure(op, false); err != nil {
 		if errors.Is(err, errNotProvisioned) {
 			return failure(request, "unavailable_profile", "operation has no prepared profile", wire.OutcomeRejected)
@@ -366,7 +359,7 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 		UUID      string `json:"uuid"`
 		SessionID string `json:"session_id"`
 	}{"staging", "success", request.NextUUID, staging.SessionID})
-	var refused, malformed, full, completing bool
+	var refused, malformed, completing bool
 	var problem string
 	output, err := op.server.RegistrationTransaction(func(session Session) (Decision, error) {
 		accepted, err := session.AcceptRegistration(registration)
@@ -393,10 +386,6 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 		}
 		if !transition.HasMessage || len(transition.Data) == 0 {
 			problem = "native registration produced no response"
-			return nil, errRejected
-		}
-		if e.config.MaxSessions > 0 && (transition.KeyID <= e.config.ServerKID || transition.KeyID-e.config.ServerKID > uint64(e.config.MaxSessions)) {
-			full = true
 			return nil, errRejected
 		}
 		// Completion reads the allocator and the new peer's row, which must be
@@ -431,9 +420,6 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 		return failure(request, "invalid_input", "invalid registration", wire.OutcomeRejected)
 	case refused:
 		return failure(request, "registration_refused", "registration is not authentic or was already accepted; the agent must register again", wire.OutcomeRejected)
-	case full:
-		op.full = true
-		return failure(request, "capacity", "session limit reached", wire.OutcomeRejected)
 	case problem != "":
 		return failure(request, "native_failure", problem, wire.OutcomeRejected)
 	case completing && err != nil && !op.rows.outcome.sent:

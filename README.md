@@ -255,7 +255,7 @@ Registration commits twice: acceptance writes the replay marker, then completion
 
 Request idempotency comes from Mythic's storage result journal. Mythic enforces retention: it deletes saved results once they are older than the advertised `result_retention_seconds` (default 86,400, set with `BEACONCRYPT_RESULT_RETENTION_SECONDS`). A request whose result has been deleted is new input. Replayed ciphertext is then refused by the ratchet and a replayed registration by its replay marker, both without a commit; a repeated seal produces a fresh record.
 
-`BEACONCRYPT_MAX_SESSIONS` limits the sessions of each operation, as a guard against registration floods; it is unlimited by default. Nothing reclaims a session. A registration over the limit is refused with `capacity` after its acceptance, so it consumes its replay marker but creates no peer row. The provider then refuses later registrations for that operation before acceptance, until it restarts.
+The provider does not limit the number of sessions in an operation, and nothing reclaims a session. `BEACONCRYPT_MAX_SESSIONS` has been removed and is ignored if set.
 
 The message limit is fixed at 32 MiB and advertised as `max_message_bytes`. It is a complete encoded-frame bound, not a 32 MiB application-plaintext allowance: authentication, CBOR framing, and any Mythic task or P2P envelopes also consume space. Durable results allow 64 MiB for JSON/base64 encoding of a maximum-size frame. Structural registration preflight rejects malformed frames before the native acceptance step, which therefore writes no marker; cryptographic validation stays in Beaconcrypt.
 

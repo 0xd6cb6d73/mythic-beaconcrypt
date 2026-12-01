@@ -82,9 +82,7 @@ type Store interface {
 
 type Config struct {
 	// Namespace is the Mythic storage namespace of every row.
-	Namespace string
-	ServerKID uint64
-	// MaxSessions limits sessions per operation; zero means no limit.
-	MaxSessions            int
+	Namespace              string
+	ServerKID              uint64
 	ResultRetentionSeconds int
 }

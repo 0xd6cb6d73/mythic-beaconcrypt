@@ -35,13 +35,11 @@ and are not printed or stored in reports.
 
 Use `--api-token-file /path/to/token` to run under an existing operation bot
 instead. This keeps the operator's current operation unchanged and lets tests
-use a fresh operation with its own provider identity and session limit. The token
+use a fresh operation with its own provider identity. The token
 needs `payload.write`, `task.write`, `callback.read`, `response.read`, `file.write`,
 `c2.write`, `mythic.read`, and `operation.read`. Store it in a file readable only by
 its owner, and revoke the temporary token after the run. The script does not
-create operations or issue tokens. An operation that has reached the provider's
-`BEACONCRYPT_MAX_SESSIONS` limit, if one is set, cannot register another agent;
-select a fresh test operation instead of resetting live callbacks.
+create operations or issue tokens.
 
 The default runs three simultaneous real agents and three `pwd` task/response
 exchanges per agent. `--agents 1` through `--agents 3` and `--messages 1` through
