@@ -227,10 +227,18 @@ func TestRowEngineStorageCostIsConstantAsSessionsGrow(t *testing.T) {
 			if now.Loads != 1 || now.Commits != 1 || now.Lookups != 1 || now.Loads != base.Loads {
 				t.Fatalf("%s storage calls with %d sessions: %+v", name, sessions, now)
 			}
-			// A peer row's size varies by a few bytes with its counters; it
-			// does not depend on how many other sessions exist.
-			for _, delta := range []int{now.StateBytesRead - base.StateBytesRead, now.StateBytesWritten - base.StateBytesWritten, now.WireBytes - base.WireBytes} {
-				if delta > 32 || delta < -32 {
+			// A peer row's size varies by a few tens of bytes with its counters.
+			// The wire carries the row that was read and the row that was
+			// written, both in base64, so it varies by more. Neither depends on
+			// how many other sessions exist: touching one more peer row would
+			// add about 800 state bytes and over 1,000 wire bytes.
+			const stateTolerance, wireTolerance = 128, 512
+			for _, change := range []struct{ delta, tolerance int }{
+				{now.StateBytesRead - base.StateBytesRead, stateTolerance},
+				{now.StateBytesWritten - base.StateBytesWritten, stateTolerance},
+				{now.WireBytes - base.WireBytes, wireTolerance},
+			} {
+				if change.delta > change.tolerance || change.delta < -change.tolerance {
 					t.Fatalf("%s storage bytes grew with %d sessions: %+v then %+v", name, sessions, base, now)
 				}
 			}
