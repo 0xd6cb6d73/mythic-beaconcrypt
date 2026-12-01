@@ -58,6 +58,5 @@ type Config struct {
 	MaxProfiles            int
 	MaxSessions            int
 	MaxRequests            int
-	MaxMessageBytes        int
 	ResultRetentionSeconds int
 }

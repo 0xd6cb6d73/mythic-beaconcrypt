@@ -45,8 +45,8 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeLifecycleBroker(t, peer)
-	config := lifecycleConfig{Config: Config{Name: "beaconcrypt-test-" + uuid.NewString(), AMQPURL: address, RPCTimeout: 2 * time.Second, Description: "Lifecycle test provider", Version: "1.0.0"}, Engine: engine.Config{Namespace: "test", StateID: "owner", MaxMessageBytes: 4096, ResultRetentionSeconds: 3600}}
-	config.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{engine.Scheme}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: config.Engine.MaxMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
+	config := lifecycleConfig{Config: Config{Name: "beaconcrypt-test-" + uuid.NewString(), AMQPURL: address, RPCTimeout: 2 * time.Second, Description: "Lifecycle test provider", Version: "1.0.0"}, Engine: engine.Config{Namespace: "test", StateID: "owner", ResultRetentionSeconds: 3600}}
+	config.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{engine.Scheme}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: engine.MaxProviderMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
 	route, err := wire.RoutingKey(config.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 		if err := json.Unmarshal(body, &message); err != nil {
 			return nil, err
 		}
-		if message.ContainerVersion != ContainerVersion || message.Container.Name != config.Name || message.Container.Type != "crypto" || message.Container.Capabilities.MaxMessageBytes != config.Engine.MaxMessageBytes {
+		if message.ContainerVersion != ContainerVersion || message.Container.Name != config.Name || message.Container.Type != "crypto" || message.Container.Capabilities.MaxMessageBytes != config.Capabilities.MaxMessageBytes {
 			return nil, errors.New("invalid crypto worker sync")
 		}
 		probe, err := testbroker.Connect(ctx, address)
@@ -138,7 +138,7 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 	if err = json.Unmarshal(response.ProviderJSON, &capabilities); err != nil {
 		t.Fatal(err)
 	}
-	if capabilities.MaxMessageBytes != config.Engine.MaxMessageBytes || capabilities.ResultRetentionSeconds != config.Engine.ResultRetentionSeconds {
+	if capabilities.MaxMessageBytes != config.Capabilities.MaxMessageBytes || capabilities.ResultRetentionSeconds != config.Engine.ResultRetentionSeconds {
 		t.Fatal("business response differs from synced capabilities")
 	}
 	// An accepted state-changing operation crosses SDK RPC, the JSON storage

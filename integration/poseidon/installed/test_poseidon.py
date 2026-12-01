@@ -96,21 +96,34 @@ def write_report(path, report):
     path.write_text(json.dumps(report, indent=2) + "\n")
 
 
-def beaconcrypt_alias(backend):
-    try:
-        return {"native": "Native", "wasm": "WASM"}[backend]
-    except KeyError:
-        raise ValueError("Beaconcrypt backend must be native or wasm") from None
+# The provider advertises one scheme, the Beaconcrypt server protocol. Callbacks
+# report it as their crypto type; the agent's backend is a Poseidon build choice.
+BEACONCRYPT_SCHEME = "beaconcrypt"
+BEACONCRYPT_SELECTION = "provider:beaconcrypt:" + BEACONCRYPT_SCHEME
+BEACONCRYPT_BACKENDS = ("native", "wasm")
+# Only the WASM backend links wazero, so its module path identifies the build.
+WASM_RUNTIME_MARKER = b"github.com/tetratelabs/wazero"
 
 
-def beaconcrypt_selection(backend):
-    return "provider:beaconcrypt:" + beaconcrypt_alias(backend)
+def beaconcrypt_backend(backend):
+    if backend not in BEACONCRYPT_BACKENDS:
+        raise ValueError("Beaconcrypt backend must be native or wasm")
+    return backend
 
 
-def advertised_build_parameters(parameters):
+def advertised_build_parameters(parameters, backend=None):
+    """Build parameters for a payload; backend is set only for Beaconcrypt payloads."""
     if "beaconcrypt_backend" in parameters:
-        raise ValueError("Advertised crypto choices must select the backend without a build parameter")
-    return [{"name": name, "value": value} for name, value in parameters.items()]
+        raise ValueError("Pass the Beaconcrypt backend separately so it is validated")
+    selected = [{"name": name, "value": value} for name, value in parameters.items()]
+    if backend is not None:
+        selected.append({"name": "beaconcrypt_backend", "value": beaconcrypt_backend(backend)})
+    return selected
+
+
+def verify_beaconcrypt_backend(artifact, backend):
+    if (WASM_RUNTIME_MARKER in artifact) != (beaconcrypt_backend(backend) == "wasm"):
+        raise RuntimeError(f"Payload artifact was not built with the {backend} Beaconcrypt backend")
 
 
 def run_case(client, binary, payload_id, work, agent_count, message_count, backend,
@@ -119,7 +132,7 @@ def run_case(client, binary, payload_id, work, agent_count, message_count, backe
     work.mkdir()
     processes, logs, callbacks, tasks = [], [], [], []
     report = {"status": "fail", "agents": agent_count, "messages_per_agent": message_count,
-              "beaconcrypt_backend": backend, "beaconcrypt_alias": beaconcrypt_alias(backend),
+              "beaconcrypt_backend": backend,
               "callbacks": callbacks, "pwd_tasks": tasks}
     expected_commands = {"pwd", "exit"}
     if payload_size:
@@ -188,8 +201,8 @@ def run_case(client, binary, payload_id, work, agent_count, message_count, backe
                 callback = by_pid.get(process.pid)
                 if not callback or callback["cwd"] != str(work / f"agent-{index + 1}"):
                     raise RuntimeError("Callback PID or directory does not match its real agent process")
-                if callback["crypto_type"] != beaconcrypt_alias(backend):
-                    raise RuntimeError("Callback does not use the selected Beaconcrypt alias")
+                if callback["crypto_type"] != BEACONCRYPT_SCHEME:
+                    raise RuntimeError("Callback does not use the Beaconcrypt scheme")
                 # Callback creation commits before its loaded commands are copied.
                 if {loaded["command"]["cmd"] for loaded in callback["loadedcommands"]} != expected_commands:
                     return None
@@ -285,7 +298,7 @@ def main():
     report = {"status": "fail", "mythic": args.url,
               "callback": f"http://127.0.0.1:{args.callback_port}",
               "beaconcrypt_backend": args.beaconcrypt_backend,
-              "beaconcrypt_alias": beaconcrypt_alias(args.beaconcrypt_backend), "cases": []}
+              "cases": []}
     if args.payload_sizes:
         report["payload_value_bytes"] = args.payload_sizes
     try:
@@ -327,7 +340,7 @@ def main():
             "build_parameters": advertised_build_parameters({
                 "architecture": "AMD_x64", "mode": "default", "garble": False, "debug": False,
                 "static": False, "proxy_bypass": True, "egress_order": ["http"],
-                "egress_failover": "failover", "failover_threshold": 10}),
+                "egress_failover": "failover", "failover_threshold": 10}, args.beaconcrypt_backend),
             "c2_profiles": [{"c2_profile": "http", "c2_profile_parameters": {
                 "callback_host": "http://127.0.0.1", "callback_port": args.callback_port,
                 "callback_interval": 1, "callback_jitter": 0,
@@ -335,7 +348,7 @@ def main():
                 "get_uri": "index", "post_uri": "data", "query_path_name": "q",
                 "headers": {"User-Agent": "Poseidon installed integration test"},
                 "proxy_host": "", "proxy_port": "", "proxy_user": "", "proxy_pass": "",
-                "encrypted_exchange_check": False, "AESPSK": beaconcrypt_selection(args.beaconcrypt_backend)}}],
+                "encrypted_exchange_check": False, "AESPSK": BEACONCRYPT_SELECTION}}],
         }
         write_report(work / "payload-config.json", configuration)
         build = client.request("/createpayload_webhook", {"input": {
@@ -359,6 +372,7 @@ def main():
         artifact = client.request("/direct/download/" + build["uuid"], binary=True)
         if not artifact.startswith(b"\x7fELF"):
             raise RuntimeError("Downloaded payload is not a Linux ELF")
+        verify_beaconcrypt_backend(artifact, args.beaconcrypt_backend)
         binary = work / "poseidon"
         binary.write_bytes(artifact)
         binary.chmod(0o700)

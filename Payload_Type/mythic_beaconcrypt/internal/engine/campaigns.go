@@ -53,8 +53,8 @@ func (c *Campaigns) Handle(ctx context.Context, request wire.Request) wire.Respo
 	if err := request.Validate(); err != nil {
 		return failure(request, "invalid_input", err.Error(), "rejected")
 	}
-	if len(request.Message) > c.config.MaxMessageBytes {
-		return failure(request, "invalid_input", "provider message exceeds configured limit", "rejected")
+	if len(request.Message) > MaxProviderMessageBytes {
+		return failure(request, "invalid_input", "provider message exceeds Beaconcrypt frame limit", "rejected")
 	}
 	if request.Scheme != "" && !isBeaconcryptScheme(request.Scheme) {
 		return failure(request, "invalid_input", "unsupported cryptographic scheme", "rejected")

@@ -11,7 +11,7 @@ The standalone HTTP suite uses Linux amd64 with Python 3. The P2P suite below
 also supports Linux ARM64 targets. The Mythic instance must run our `crypto-shim`
 server code, Hasura and its matching metadata, the HTTP profile from
 `MythicC2Profiles/http`'s `Mythic-v4.0.0` branch, our Poseidon container, and the
-`beaconcrypt` provider advertising `Native` and `WASM` from its `main` branch.
+`beaconcrypt` provider advertising the `beaconcrypt` scheme from its `main` branch.
 The Mythic server remains on `crypto-shim`. Configure HTTP's `http/c2_code/config.json` listener with
 `port: 8088`, `bind_ip: "127.0.0.1"`, and `use_ssl: false` when using Mythic's
 normal host networking. The script starts that installed HTTP profile if its
@@ -54,17 +54,18 @@ python3 integration/poseidon/installed/test_poseidon.py --insecure --matrix \
   --beaconcrypt-backend wasm --work-dir /path/to/http-wasm
 ```
 
-`--beaconcrypt-backend` accepts `native` (the default) or `wasm`. It selects
-`provider:beaconcrypt:Native` or `provider:beaconcrypt:WASM` in the submitted
-HTTP profile. There is no `beaconcrypt_backend` payload build parameter. The
-selected alias must appear exactly in each callback's `crypto_type`; a legacy
-`beaconcrypt` callback cannot satisfy a Native or WASM test. These aliases choose
-the agent implementation and use the same worker engine and wire protocol.
+`--beaconcrypt-backend` accepts `native` (the default) or `wasm`. The submitted
+HTTP profile always selects `provider:beaconcrypt:beaconcrypt`, and the backend
+is sent as Poseidon's `beaconcrypt_backend` build parameter. Each callback's
+`crypto_type` must be `beaconcrypt`. Because the callback cannot show the
+backend, the runner checks the downloaded artifact instead: only a WASM build
+links the wazero runtime, so its module path must be present for `wasm` and
+absent for `native`.
 
 Each invocation's nine cases execute sequentially and share one payload build.
 They start 18 fresh agent processes and verify 36 `pwd` exchanges. Agents within each case run
 simultaneously; each round submits their tasks concurrently. Every agent must
-have a distinct callback using the selected `Native` or `WASM` alias, report its
+have a distinct callback using the `beaconcrypt` scheme, report its
 own PID and working directory, and return exactly one correct response to each task. The test waits
 for both `pwd` and `exit` to appear in each callback's loaded commands before
 submitting tasks, since Mythic populates those after creating the callback.
@@ -111,7 +112,7 @@ python3 integration/poseidon/installed/test_p2p.py --insecure \
 Repeat with `--beaconcrypt-backend wasm` and a separate evidence directory to
 test the embedded backend. This flag applies to Beaconcrypt selections on both
 the HTTP egress and TCP children; `none` and `aes256_hmac` keep their normal
-settings. Reports retain the selected backend and exact provider alias.
+settings. Reports record the selected backend.
 
 Add `--mixed-children` to also test each egress mode with one `none`, one AESPSK,
 and one Beaconcrypt TCP child simultaneously. This requires `--p2p-agents=3`
@@ -201,8 +202,8 @@ directory during installation.
 The offline tests check crypto/architecture selection, ELF validation, explicit
 emulator commands and matrix coverage, and verify that the oracle rejects routing
 mixups. Listener regressions reproduce the real `TIME_WAIT` false positive and verify
-socket ownership and `LISTEN` state. Backend tests check exact advertised aliases, both role overrides,
-callback selection and rejection of hidden backend build parameters. The
+socket ownership and `LISTEN` state. Backend tests check the provider selection and backend build parameter, artifact
+backend detection, both role overrides, and the callback's crypto type. The
 integration itself always uses real agents and the real server:
 
 ```sh
@@ -271,8 +272,11 @@ These are logical task and response sizes, not a promise that each value is one
 wire frame. Poseidon normally splits user output into 512,000-byte chunks, and
 HTTP polling and P2P delegation can aggregate multiple chunks or agents into a
 larger envelope. The tests do not change chunking, profile containers, or message
-limits. The provider defaults to Beaconcrypt's inclusive 32 MiB complete encoded-frame
-limit; `BEACONCRYPT_MAX_MESSAGE_BYTES` may lower that admission limit. Task JSON,
+limits. The provider admits Beaconcrypt's fixed, inclusive 32 MiB complete
+encoded-frame limit, and Poseidon enforces the same limit before encrypting. It
+splits a larger poll into several messages, reports a single task response that
+cannot fit as a task error, and bounds what a TCP P2P agent produces itself to
+8 MiB per message so that relays can carry it. Task JSON,
 P2P delegation, authentication, CBOR framing, and base64 can make a logical
 value substantially larger on the wire. Other transport bounds also apply. Any
 limit failures remain failures in the report; they are not silently skipped or

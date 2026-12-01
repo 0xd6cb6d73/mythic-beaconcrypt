@@ -40,8 +40,8 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	if err := request.Validate(); err != nil {
 		return failure(request, "invalid_input", err.Error(), "rejected")
 	}
-	if len(request.Message) > e.config.MaxMessageBytes {
-		return failure(request, "invalid_input", "provider message exceeds configured limit", "rejected")
+	if len(request.Message) > MaxProviderMessageBytes {
+		return failure(request, "invalid_input", "provider message exceeds Beaconcrypt frame limit", "rejected")
 	}
 	if request.Scheme != "" && !isBeaconcryptScheme(request.Scheme) {
 		return failure(request, "invalid_input", "unsupported cryptographic scheme", "rejected")

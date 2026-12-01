@@ -17,12 +17,12 @@ import (
 )
 
 const (
-	// Scheme preserves existing profiles and callbacks. The aliases select the
-	// client implementation while using the same Beaconcrypt server protocol.
-	Scheme       = "beaconcrypt"
-	SchemeNative = "Native"
-	SchemeWASM   = "WASM"
+	// Scheme names the Beaconcrypt server protocol. Clients choose their own
+	// implementation (for example native or WASM) without a provider change.
+	Scheme = "beaconcrypt"
 	// MaxProviderMessageBytes matches Beaconcrypt's complete encoded-frame bound.
+	// It is fixed rather than configurable: clients enforce the same library
+	// constant before encrypting and cannot learn a lower deployment limit.
 	// Plaintext must also leave room for the protocol's authentication and CBOR
 	// framing; the native library enforces that bound before mutating a ratchet.
 	MaxProviderMessageBytes = 32 << 20
@@ -102,13 +102,10 @@ func New(config Config, factory Factory, store Store) (*Engine, error) {
 	if config.MaxRequests == 0 {
 		config.MaxRequests = 5000
 	}
-	if config.MaxMessageBytes == 0 {
-		config.MaxMessageBytes = MaxProviderMessageBytes
-	}
 	if config.ResultRetentionSeconds == 0 {
 		config.ResultRetentionSeconds = 86400
 	}
-	if config.MaxProfiles < 1 || config.MaxSessions < 1 || config.MaxRequests < 1 || config.MaxMessageBytes < 1 || config.MaxMessageBytes > MaxProviderMessageBytes || config.ResultRetentionSeconds < 1 {
+	if config.MaxProfiles < 1 || config.MaxSessions < 1 || config.MaxRequests < 1 || config.ResultRetentionSeconds < 1 {
 		return nil, errors.New("invalid provider admission limits")
 	}
 	return &Engine{config: config, factory: factory, store: store, key: wire.StateKey{Namespace: config.Namespace, StateID: config.StateID}}, nil
@@ -128,19 +125,12 @@ func validStatePart(value string, limit int) bool {
 }
 
 // SupportedSchemes returns independently owned capability names.
-func SupportedSchemes() []string { return []string{Scheme, SchemeNative, SchemeWASM} }
+func SupportedSchemes() []string { return []string{Scheme} }
 
-func isBeaconcryptScheme(scheme string) bool {
-	switch scheme {
-	case Scheme, SchemeNative, SchemeWASM:
-		return true
-	default:
-		return false
-	}
-}
+func isBeaconcryptScheme(scheme string) bool { return scheme == Scheme }
 
 func (e *Engine) Capabilities() wire.Capabilities {
-	return wire.Capabilities{APIVersion: wire.APIVersion, Schemes: SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: e.config.MaxMessageBytes, ResultRetentionSeconds: e.config.ResultRetentionSeconds}
+	return wire.Capabilities{APIVersion: wire.APIVersion, Schemes: SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: MaxProviderMessageBytes, ResultRetentionSeconds: e.config.ResultRetentionSeconds}
 }
 
 func (e *Engine) Activate(ctx context.Context) error {

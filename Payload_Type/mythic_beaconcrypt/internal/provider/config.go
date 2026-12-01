@@ -35,10 +35,6 @@ func LoadConfig() (Config, error) {
 	config := Config{Service: runtime, Engine: engine.Config{
 		Namespace: env("BEACONCRYPT_NAMESPACE", "beaconcrypt"), StateID: env("BEACONCRYPT_STATE_ID", "server"), ServerKID: kid,
 	}}
-	limits["BEACONCRYPT_MAX_MESSAGE_BYTES"] = struct {
-		fallback int
-		target   *int
-	}{engine.MaxProviderMessageBytes, &config.Engine.MaxMessageBytes}
 	limits["BEACONCRYPT_MAX_PROFILES"] = struct {
 		fallback int
 		target   *int
@@ -62,12 +58,9 @@ func LoadConfig() (Config, error) {
 		}
 		*limit.target = value
 	}
-	if config.Engine.MaxMessageBytes > engine.MaxProviderMessageBytes {
-		return Config{}, errors.New("BEACONCRYPT_MAX_MESSAGE_BYTES must not exceed 32 MiB")
-	}
 	config.Service.Description = "Beaconcrypt cryptographic provider"
 	config.Service.Version = Version
-	config.Service.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: engine.SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: config.Engine.MaxMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
+	config.Service.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: engine.SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: engine.MaxProviderMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
 	return config, nil
 }
 

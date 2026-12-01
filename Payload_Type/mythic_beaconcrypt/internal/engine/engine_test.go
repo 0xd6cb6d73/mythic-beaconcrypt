@@ -840,10 +840,7 @@ func TestReadOnlyQueriesDoNotConsumeAdmissionOrFreezeUnknownResult(t *testing.T)
 }
 
 func TestProviderMessageLimitMatchesCompleteFrameBudget(t *testing.T) {
-	if _, err := New(Config{MaxMessageBytes: MaxProviderMessageBytes + 1}, &fakeFactory{}, newMemoryStore()); err == nil {
-		t.Fatal("accepted a message limit above the complete Beaconcrypt frame budget")
-	}
-	e, err := New(Config{MaxMessageBytes: MaxProviderMessageBytes}, &fakeFactory{}, newMemoryStore())
+	e, err := New(Config{}, &fakeFactory{}, newMemoryStore())
 	if err != nil {
 		t.Fatal(err)
 	}
