@@ -28,46 +28,29 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, errors.New("invalid BEACONCRYPT_SERVER_KID")
 	}
-	limits := map[string]struct {
+	config := Config{Service: runtime, Engine: engine.Config{Namespace: env("BEACONCRYPT_NAMESPACE", "beaconcrypt"), ServerKID: kid}}
+	for _, limit := range []struct {
+		name     string
 		fallback int
 		target   *int
-	}{}
-	config := Config{Service: runtime, Engine: engine.Config{
-		Namespace: env("BEACONCRYPT_NAMESPACE", "beaconcrypt"), StateID: env("BEACONCRYPT_STATE_ID", "server"), ServerKID: kid,
-	}}
-	limits["BEACONCRYPT_MAX_MESSAGE_BYTES"] = struct {
-		fallback int
-		target   *int
-	}{engine.MaxProviderMessageBytes, &config.Engine.MaxMessageBytes}
-	limits["BEACONCRYPT_MAX_PROFILES"] = struct {
-		fallback int
-		target   *int
-	}{1000, &config.Engine.MaxProfiles}
-	limits["BEACONCRYPT_MAX_SESSIONS"] = struct {
-		fallback int
-		target   *int
-	}{1000, &config.Engine.MaxSessions}
-	limits["BEACONCRYPT_MAX_REQUESTS"] = struct {
-		fallback int
-		target   *int
-	}{5000, &config.Engine.MaxRequests}
-	limits["BEACONCRYPT_RESULT_RETENTION_SECONDS"] = struct {
-		fallback int
-		target   *int
-	}{86400, &config.Engine.ResultRetentionSeconds}
-	for name, limit := range limits {
-		value, err := strconv.Atoi(env(name, strconv.Itoa(limit.fallback)))
-		if err != nil || value <= 0 {
-			return Config{}, fmt.Errorf("%s must be a positive integer", name)
+	}{
+		// Zero, the default, leaves sessions per operation unlimited.
+		{"BEACONCRYPT_MAX_SESSIONS", 0, &config.Engine.MaxSessions},
+		{"BEACONCRYPT_RESULT_RETENTION_SECONDS", 86400, &config.Engine.ResultRetentionSeconds},
+	} {
+		value := limit.fallback
+		if raw := os.Getenv(limit.name); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed <= 0 {
+				return Config{}, fmt.Errorf("%s must be a positive integer", limit.name)
+			}
+			value = parsed
 		}
 		*limit.target = value
 	}
-	if config.Engine.MaxMessageBytes > engine.MaxProviderMessageBytes {
-		return Config{}, errors.New("BEACONCRYPT_MAX_MESSAGE_BYTES must not exceed 32 MiB")
-	}
 	config.Service.Description = "Beaconcrypt cryptographic provider"
 	config.Service.Version = Version
-	config.Service.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: engine.SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: config.Engine.MaxMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
+	config.Service.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: engine.SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: engine.MaxProviderMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
 	return config, nil
 }
 

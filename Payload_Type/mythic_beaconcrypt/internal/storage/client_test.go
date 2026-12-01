@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -54,6 +55,10 @@ func TestStorageClientTypedMethodsAndBinaryState(t *testing.T) {
 	key := wire.StateKey{Namespace: "server", StateID: "owner-1"}
 	blob := []byte{0, 255, 128, 1, 0}
 	digest := strings.Repeat("a", 64)
+	commit := wire.CommitRequest{Namespace: key.Namespace,
+		Expect: []wire.Expectation{{StateID: key.StateID, Revision: 4}, {StateID: "marker", Revision: 2}, {StateID: "new", Absent: true}},
+		Writes: []wire.StateWrite{{StateID: key.StateID, StateBlob: blob}, {StateID: "new", StateBlob: []byte{}}},
+		Result: &wire.ResultRecord{StateID: key.StateID, RequestID: "immutable-id", InputDigest: digest, Result: json.RawMessage(`{"message":"AP8="}`)}}
 	seen := map[string]bool{}
 	client := newTestClient(t, func(_ context.Context, route string, body []byte) ([]byte, error) {
 		req := decodeRequest(t, route, body)
@@ -63,28 +68,19 @@ func TestStorageClientTypedMethodsAndBinaryState(t *testing.T) {
 		seen[req.RequestID] = true
 		var result any
 		switch req.Method {
-		case "load", "create":
-			result = wire.StoredState{StateKey: key, StateBlob: blob, ProviderJSON: json.RawMessage(`{}`)}
-		case "acquire":
-			var input wire.AcquireStateRequest
-			if err := json.Unmarshal(req.Input, &input); err != nil {
-				t.Fatal(err)
-			}
-			if input.ExpectedOwnerEpoch != 0 {
-				t.Fatal("wrong expected epoch")
-			}
-			result = wire.StoredState{StateKey: key, StateBlob: blob, ProviderJSON: json.RawMessage(`{}`), OwnerEpoch: 1}
+		case "load":
+			result = wire.StoredState{StateKey: key, StateBlob: blob, ProviderJSON: json.RawMessage(`{}`), Revision: 4}
 		case "commit":
-			var input wire.CommitStateRequest
+			var input wire.CommitRequest
 			if err := json.Unmarshal(req.Input, &input); err != nil {
 				t.Fatal(err)
 			}
-			if string(input.StateBlob) != string(blob) || input.RequestID != "immutable-id" || input.InputDigest != digest {
-				t.Fatal("commit input changed")
+			if !reflect.DeepEqual(input, commit) {
+				t.Fatalf("commit input changed: %+v", input)
 			}
-			result = wire.CommitResult{Revision: 1, Result: json.RawMessage(`{"message":"AP8="}`)}
+			result = wire.CommitResult{Revisions: []wire.RowRevision{{StateID: key.StateID, Revision: 5}, {StateID: "new", Revision: 1}}, Result: input.Result.Result}
 		case "get_result":
-			result = wire.OperationResult{StateKey: key, RequestID: "immutable-id", InputDigest: digest, Revision: 1, Result: json.RawMessage(`{"message":"AP8="}`)}
+			result = wire.OperationResult{StateKey: key, RequestID: "immutable-id", InputDigest: digest, Revision: 5, Result: json.RawMessage(`{"message":"AP8="}`)}
 		default:
 			t.Fatalf("unexpected method %q", req.Method)
 		}
@@ -95,32 +91,77 @@ func TestStorageClientTypedMethodsAndBinaryState(t *testing.T) {
 		return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Success: true, Result: encoded}), nil
 	})
 	loaded, err := client.Load(context.Background(), key)
-	if err != nil || string(loaded.StateBlob) != string(blob) {
+	if err != nil || string(loaded.StateBlob) != string(blob) || loaded.Revision != 4 {
 		t.Fatalf("load: %#v %v", loaded, err)
 	}
-	if _, err = client.Create(context.Background(), wire.CreateStateRequest{StateKey: key, StateBlob: blob}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = client.Acquire(context.Background(), wire.AcquireStateRequest{StateKey: key}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = client.Commit(context.Background(), wire.CommitStateRequest{StateKey: key, RequestID: "immutable-id", InputDigest: digest, StateBlob: blob}); err != nil {
-		t.Fatal(err)
+	if committed, err := client.Commit(context.Background(), commit); err != nil || committed.Revisions[1].Revision != 1 {
+		t.Fatalf("commit: %+v %v", committed, err)
 	}
 	if _, err = client.LookupResult(context.Background(), wire.LookupResultRequest{StateKey: key, RequestID: "immutable-id", InputDigest: digest}); err != nil {
 		t.Fatal(err)
 	}
-	if len(seen) != 5 {
-		t.Fatalf("expected five calls, got %d", len(seen))
+	if len(seen) != 3 {
+		t.Fatalf("expected three calls, got %d", len(seen))
+	}
+}
+
+// A commit reply must answer the request: a result exactly when one was sent,
+// and one revision per write that follows its expectation.
+func TestStorageClientRejectsCommitRepliesThatDoNotMatch(t *testing.T) {
+	commit := wire.CommitRequest{Namespace: "ns", Expect: []wire.Expectation{{StateID: "a", Revision: 3}, {StateID: "b", Absent: true}},
+		Writes: []wire.StateWrite{{StateID: "a"}, {StateID: "b"}},
+		Result: &wire.ResultRecord{StateID: "a", RequestID: "r", InputDigest: strings.Repeat("a", 64), Result: json.RawMessage(`{}`)}}
+	valid := wire.CommitResult{Revisions: []wire.RowRevision{{StateID: "a", Revision: 4}, {StateID: "b", Revision: 1}}, Result: json.RawMessage(`{}`)}
+	if err := ValidateCommitResult(commit, valid); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCommitResult(commit, wire.CommitResult{Revisions: []wire.RowRevision{}, Result: json.RawMessage(`{"saved":1}`), Cached: true}); err != nil {
+		t.Fatalf("cached reply: %v", err)
+	}
+	for name, mutate := range map[string]func(*wire.CommitResult){
+		"missing result":   func(r *wire.CommitResult) { r.Result = nil },
+		"missing revision": func(r *wire.CommitResult) { r.Revisions = r.Revisions[:1] },
+		"wrong order":      func(r *wire.CommitResult) { r.Revisions[0], r.Revisions[1] = r.Revisions[1], r.Revisions[0] },
+		"skipped revision": func(r *wire.CommitResult) { r.Revisions[0].Revision = 5 },
+		"created at two":   func(r *wire.CommitResult) { r.Revisions[1].Revision = 2 },
+		"cached with rows": func(r *wire.CommitResult) { r.Cached = true },
+		"invalid result":   func(r *wire.CommitResult) { r.Result = json.RawMessage(`{`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			reply := valid
+			reply.Revisions = append([]wire.RowRevision(nil), valid.Revisions...)
+			mutate(&reply)
+			if err := ValidateCommitResult(commit, reply); err == nil {
+				t.Fatal("mismatched commit reply accepted")
+			}
+		})
+	}
+	withoutResult := commit
+	withoutResult.Result = nil
+	if err := ValidateCommitResult(withoutResult, valid); err == nil {
+		t.Fatal("result accepted for a commit that sent none")
+	}
+}
+
+func TestStorageClientRejectsInvalidRequestsBeforeSending(t *testing.T) {
+	client := newTestClient(t, func(context.Context, string, []byte) ([]byte, error) {
+		t.Fatal("invalid request was sent")
+		return nil, nil
+	})
+	if _, err := client.Commit(context.Background(), wire.CommitRequest{Namespace: "ns"}); !errors.Is(err, wire.ErrInvalidInput) {
+		t.Fatalf("empty commit: %v", err)
+	}
+	if _, err := client.Load(context.Background(), wire.StateKey{Namespace: "ns", StateID: "bad id"}); !errors.Is(err, wire.ErrInvalidInput) {
+		t.Fatalf("invalid key: %v", err)
 	}
 }
 
 func TestStorageClientRejectsMalformedOrMismatchedReplies(t *testing.T) {
-	for _, name := range []string{"missing correlation", "malformed JSON", "request id", "provider name", "api version", "contradiction", "missing result", "wrong state"} {
+	for _, name := range []string{"missing correlation", "malformed JSON", "request id", "provider name", "api version", "contradiction", "missing result", "wrong state", "zero revision"} {
 		t.Run(name, func(t *testing.T) {
 			client := newTestClient(t, func(_ context.Context, route string, body []byte) ([]byte, error) {
 				req := decodeRequest(t, route, body)
-				res := response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Success: true, Result: json.RawMessage(`{"namespace":"server","state_id":"owner-1","state_blob":"AA==","provider_json":{},"revision":0,"owner_epoch":0}`)}
+				res := response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Success: true, Result: json.RawMessage(`{"namespace":"server","state_id":"owner-1","state_blob":"AA==","provider_json":{},"revision":1}`)}
 				switch name {
 				case "missing correlation":
 					return []byte(`{"success":false,"error":"unauthorized"}`), nil
@@ -131,11 +172,13 @@ func TestStorageClientRejectsMalformedOrMismatchedReplies(t *testing.T) {
 				case "api version":
 					res.APIVersion++
 				case "contradiction":
-					res.Error = &wire.Failure{Code: "not_found"}
+					res.Error = &wire.StorageFailure{Code: "not_found"}
 				case "missing result":
 					res.Result = nil
 				case "wrong state":
-					res.Result = json.RawMessage(`{"namespace":"other","state_id":"owner-1","state_blob":"AA==","provider_json":{}}`)
+					res.Result = json.RawMessage(`{"namespace":"other","state_id":"owner-1","state_blob":"AA==","provider_json":{},"revision":1}`)
+				case "zero revision":
+					res.Result = json.RawMessage(`{"namespace":"server","state_id":"owner-1","state_blob":"AA==","provider_json":{},"revision":0}`)
 				}
 				reply := responseBytes(t, res)
 				if name == "malformed JSON" {
@@ -151,16 +194,28 @@ func TestStorageClientRejectsMalformedOrMismatchedReplies(t *testing.T) {
 }
 
 func TestStorageClientMapsCorrelatedFailures(t *testing.T) {
-	for code, sentinel := range map[string]error{"not_found": wire.ErrNotFound, "already_exists": wire.ErrAlreadyExists, "stale_writer": wire.ErrStaleWriter, "request_conflict": wire.ErrRequestConflict, "invalid_input": wire.ErrInvalidInput} {
+	for code, sentinel := range map[string]error{"not_found": wire.ErrNotFound, "precondition_failed": wire.ErrPreconditionFailed, "request_conflict": wire.ErrRequestConflict, "invalid_input": wire.ErrInvalidInput, "unauthorized": ErrUnauthorized} {
 		t.Run(code, func(t *testing.T) {
 			client := newTestClient(t, func(_ context.Context, route string, body []byte) ([]byte, error) {
 				req := decodeRequest(t, route, body)
-				return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.Failure{Code: code, Message: "trusted failure"}}), nil
+				return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.StorageFailure{Code: code, Message: "trusted failure", StateID: "marker"}}), nil
 			})
-			if _, err := client.Load(context.Background(), wire.StateKey{}); !errors.Is(err, sentinel) {
+			_, err := client.Load(context.Background(), wire.StateKey{Namespace: "ns", StateID: "row"})
+			if !errors.Is(err, sentinel) {
 				t.Fatalf("wrong error: %v", err)
 			}
+			var precondition *wire.PreconditionError
+			if code == "precondition_failed" && (!errors.As(err, &precondition) || precondition.StateID != "marker") {
+				t.Fatalf("precondition failure lost its row: %v", err)
+			}
 		})
+	}
+	client := newTestClient(t, func(_ context.Context, route string, body []byte) ([]byte, error) {
+		req := decodeRequest(t, route, body)
+		return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.StorageFailure{Code: "precondition_failed"}}), nil
+	})
+	if _, err := client.Load(context.Background(), wire.StateKey{Namespace: "ns", StateID: "row"}); err == nil || errors.Is(err, wire.ErrPreconditionFailed) {
+		t.Fatalf("precondition failure without a row was trusted: %v", err)
 	}
 }
 
@@ -168,7 +223,7 @@ func TestStorageClientNeverAutomaticallyRetriesUncertainCommit(t *testing.T) {
 	calls := 0
 	lost := errors.New("response lost after commit")
 	client := newTestClient(t, func(context.Context, string, []byte) ([]byte, error) { calls++; return nil, lost })
-	_, err := client.Commit(context.Background(), wire.CommitStateRequest{})
+	_, err := client.Commit(context.Background(), wire.CommitRequest{Namespace: "ns", Writes: []wire.StateWrite{{StateID: "a"}}})
 	if calls != 1 || !errors.Is(err, lost) || errors.Is(err, wire.ErrNotFound) {
 		t.Fatalf("uncertain commit was trusted or retried: %d %v", calls, err)
 	}
@@ -184,9 +239,9 @@ func TestStorageClientForwardsTransientSDKAuthorization(t *testing.T) {
 			t.Fatal("storage body retained transient authorization")
 		}
 		req := decodeRequest(t, route, body)
-		return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.Failure{Code: "not_found"}}), nil
+		return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.StorageFailure{Code: "not_found"}}), nil
 	})
-	_, err := client.Load(sdk.NewContextWithAuthToken(context.Background(), token), wire.StateKey{})
+	_, err := client.Load(sdk.NewContextWithAuthToken(context.Background(), token), wire.StateKey{Namespace: "ns", StateID: "row"})
 	if !errors.Is(err, wire.ErrNotFound) {
 		t.Fatalf("unexpected storage failure: %v", err)
 	}

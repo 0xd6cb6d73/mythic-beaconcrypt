@@ -1,17 +1,127 @@
 package engine
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
 	"github.com/google/uuid"
 )
+
+const (
+	// Scheme preserves existing profiles and callbacks. The aliases select the
+	// client implementation while using the same Beaconcrypt server protocol.
+	Scheme       = "beaconcrypt"
+	SchemeNative = "Native"
+	SchemeWASM   = "WASM"
+	// MaxProviderMessageBytes matches Beaconcrypt's complete encoded-frame bound.
+	// It is fixed and advertised as max_message_bytes. Plaintext must also leave
+	// room for the protocol's authentication and CBOR framing; the native library
+	// enforces that bound before changing a ratchet.
+	MaxProviderMessageBytes = 32 << 20
+
+	profileRefPrefix = "operation:"
+	sessionRefPrefix = "peer:"
+	// commitAttempts bounds how often a message step starts again after its
+	// commit found the session row changed by another writer.
+	commitAttempts = 3
+)
+
+// errRejected aborts a transaction whose request the engine refuses; the
+// refusal itself is reported separately and nothing is committed.
+var errRejected = errors.New("request refused inside the transaction")
+
+var errNotProvisioned = errors.New("operation has no server identity")
+
+// SupportedSchemes returns independently owned capability names.
+func SupportedSchemes() []string { return []string{Scheme, SchemeNative, SchemeWASM} }
+
+func isBeaconcryptScheme(scheme string) bool {
+	switch scheme {
+	case Scheme, SchemeNative, SchemeWASM:
+		return true
+	default:
+		return false
+	}
+}
+
+// Engine serves every Mythic operation from its own Beaconcrypt row server.
+// An operation's rows are found again after a restart from its lineage, which
+// derives from the namespace, the server key ID and the operation ID; there is
+// no index record. Requests within an operation are serialized; operations run
+// independently. Callers must authenticate requests before Handle.
+type Engine struct {
+	mu         sync.Mutex
+	config     Config
+	factory    Factory
+	store      Store
+	operations map[int]*operation
+	closed     bool
+}
+
+type operation struct {
+	mu         sync.Mutex
+	id         int
+	lineage    [32]byte
+	rows       *rowAdapter
+	server     Server
+	identityID string
+	identityPK []byte
+	mldsaPK    []byte
+	// full records that registration hit the session limit, so later
+	// registrations are refused before they consume a replay marker. It is not
+	// durable; after a restart the first registration over the limit sets it.
+	full bool
+}
+
+func New(config Config, factory Factory, store Store) (*Engine, error) {
+	if factory == nil || store == nil {
+		return nil, errors.New("native factory and storage are required")
+	}
+	if config.Namespace == "" {
+		config.Namespace = "beaconcrypt"
+	}
+	if (wire.StateKey{Namespace: config.Namespace, StateID: "x"}).Validate() != nil {
+		return nil, errors.New("invalid storage namespace")
+	}
+	if config.ResultRetentionSeconds == 0 {
+		config.ResultRetentionSeconds = 86400
+	}
+	if config.MaxSessions < 0 || config.ResultRetentionSeconds < 1 {
+		return nil, errors.New("invalid provider limits")
+	}
+	return &Engine{config: config, factory: factory, store: store, operations: map[int]*operation{}}, nil
+}
+
+func (e *Engine) Capabilities() wire.Capabilities {
+	return wire.Capabilities{APIVersion: wire.APIVersion, Schemes: SupportedSchemes(), Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: MaxProviderMessageBytes, ResultRetentionSeconds: e.config.ResultRetentionSeconds}
+}
+
+// Lineage identifies the row server of one operation.
+func Lineage(namespace string, serverKID uint64, operationID int) [32]byte {
+	return sha256.Sum256(fmt.Appendf(nil, "mythic-beaconcrypt row lineage v1\x00%s\x00%d\x00%d", namespace, serverKID, operationID))
+}
+
+func profileRef(operationID int) string { return profileRefPrefix + strconv.Itoa(operationID) }
+
+func sessionRef(keyID uint64) string { return sessionRefPrefix + strconv.FormatUint(keyID, 10) }
+
+func sessionKeyID(ref string) (uint64, bool) {
+	digits, ok := strings.CutPrefix(ref, sessionRefPrefix)
+	if !ok {
+		return 0, false
+	}
+	keyID, err := strconv.ParseUint(digits, 10, 64)
+	return keyID, err == nil && sessionRef(keyID) == ref
+}
 
 func reply(request wire.Request) wire.Response {
 	return wire.Response{APIVersion: wire.APIVersion, RequestID: request.RequestID, OperationScopeID: request.OperationScopeID, AuthContext: request.AuthContext, Success: true}
@@ -24,437 +134,454 @@ func failure(request wire.Request, code, message, outcome string) wire.Response 
 	return response
 }
 
-func nativeFailure(request wire.Request, message string, err error) wire.Response {
-	code := "native_failure"
-	if errors.Is(err, ErrNativePersistence) {
-		code = "native_persistence_failure"
-	}
-	return failure(request, code, message, "unresolved")
-}
-
-// Handle keeps native work, metadata changes, and the immutable result under
-// one owner mutex. The request's transient auth context never enters storage.
-func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response {
+func (e *Engine) operation(id int) *operation {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := request.Validate(); err != nil {
-		return failure(request, "invalid_input", err.Error(), "rejected")
+	if e.closed {
+		return nil
 	}
-	if len(request.Message) > e.config.MaxMessageBytes {
-		return failure(request, "invalid_input", "provider message exceeds configured limit", "rejected")
+	op := e.operations[id]
+	if op == nil {
+		op = &operation{id: id, lineage: Lineage(e.config.Namespace, e.config.ServerKID, id), rows: newRowAdapter(e.store, e.config.Namespace)}
+		e.operations[id] = op
+	}
+	return op
+}
+
+// Handle answers one authenticated provider request. The request's transient
+// auth context never enters storage.
+func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response {
+	if err := request.Validate(); err != nil {
+		return failure(request, "invalid_input", err.Error(), wire.OutcomeRejected)
+	}
+	if len(request.Message) > MaxProviderMessageBytes {
+		return failure(request, "invalid_input", "provider message exceeds configured limit", wire.OutcomeRejected)
 	}
 	if request.Scheme != "" && !isBeaconcryptScheme(request.Scheme) {
-		return failure(request, "invalid_input", "unsupported cryptographic scheme", "rejected")
+		return failure(request, "invalid_input", "unsupported cryptographic scheme", wire.OutcomeRejected)
 	}
-	if e.campaignID != 0 && request.OperationScopeID != e.campaignID {
-		return failure(request, "invalid_input", "operation scope does not match this campaign", "rejected")
+	if request.Namespace != "" && request.Namespace != e.config.Namespace {
+		return failure(request, "unavailable_session", "state scope does not match this provider", wire.OutcomeRejected)
 	}
-	provision := e.campaignID != 0 && request.Method == wire.PrepareProfile && request.Namespace == "" && request.StateID == ""
-	if err := e.activate(ctx, provision); err != nil {
-		return failure(request, "owner_unavailable", "durable owner is unavailable; recovery is required", "unresolved")
-	}
-	// Authorize cached outcomes against the current owner as well. A replaced
-	// worker must not keep serving results using stale revocation metadata.
-	current, err := e.store.Load(ctx, e.key)
-	if err != nil {
-		e.discard()
-		return failure(request, "storage_unavailable", "cannot verify current owner", "unresolved")
-	}
-	if current.OwnerEpoch != e.head.OwnerEpoch || current.Revision != e.head.Revision {
-		if current.OwnerEpoch != e.head.OwnerEpoch {
-			e.fenced = true
-		}
-		e.discard()
-		return failure(request, "stale_owner", "provider owner was replaced or changed", "unresolved")
-	}
-	digest, err := request.Digest()
-	if err != nil {
-		return failure(request, "invalid_input", "cannot digest request", "rejected")
-	}
-	if index, ok := e.data.Requests[request.RequestID]; ok {
-		if index.Digest != digest {
-			return failure(request, "request_conflict", "request ID has different immutable input", "rejected")
-		}
-		if err := e.authorizeIndex(index, request.OperationScopeID); err != nil {
-			return failure(request, "unavailable_session", err.Error(), "rejected")
-		}
-	}
-	if err := e.authorize(request); err != nil {
-		return failure(request, "unavailable_session", err.Error(), "rejected")
-	}
-	if request.Method == wire.Open || request.Method == wire.Seal {
-		s := e.data.Sessions[request.SessionRef]
-		if s.UnresolvedRequestID != "" && s.UnresolvedRequestID != request.RequestID {
-			return failure(request, "session_unresolved", "native session requires reestablishment after an unresolved failure", "unresolved")
-		}
-	}
-	// Queries observe the latest committed outcome and do not grow the durable
-	// request journal. In particular an unresolved lookup must remain pollable.
-	if request.Method == wire.Describe || request.Method == wire.GetOperation {
-		response, _, _ := e.perform(ctx, request)
-		return response
-	}
-	saved, err := e.store.LookupResult(ctx, wire.LookupResultRequest{StateKey: e.key, RequestID: request.RequestID, InputDigest: digest})
-	if err == nil {
-		return e.restoreResponse(request, saved.Result)
-	}
-	if errors.Is(err, wire.ErrRequestConflict) {
-		return failure(request, "request_conflict", "request ID has different immutable input", "rejected")
-	}
-	if !errors.Is(err, wire.ErrNotFound) {
-		e.discard()
-		return failure(request, "storage_unavailable", "cannot determine the prior request outcome", "unresolved")
-	}
-	if _, indexed := e.data.Requests[request.RequestID]; indexed {
-		return failure(request, "result_unavailable", "a committed result is missing or expired", "unresolved")
-	}
-	if request.Method == wire.RevokeSession && e.data.Sessions[request.SessionRef].Revoked {
-		return failure(request, "already_revoked", "session is already revoked", "rejected")
-	}
-	if request.Method != wire.RevokeSession && ordinaryRequestCount(e.data) >= e.config.MaxRequests {
-		return failure(request, "capacity", "durable request admission limit reached", "rejected")
-	}
-	e.data.Requests[request.RequestID] = requestIndex{Digest: digest, OperationID: request.OperationScopeID, Method: request.Method, SessionRef: request.SessionRef}
-	// A first revoke consumes its pre-reserved index and tombstone space after
-	// perform marks the session revoked. It never needs native work.
-	if request.Method != wire.RevokeSession && !e.metadataFits() {
-		delete(e.data.Requests, request.RequestID)
-		return failure(request, "capacity", "provider metadata admission limit reached", "rejected")
-	}
-	response, usedNative, nativeFailed := e.perform(ctx, request)
-	if response.SessionRef != "" {
-		index := e.data.Requests[request.RequestID]
-		index.SessionRef = response.SessionRef
-		e.data.Requests[request.RequestID] = index
-	}
-	checkpoint := e.head.StateBlob
-	if usedNative {
-		checkpoint, err = e.native.Export()
-		if err != nil || len(checkpoint) == 0 || len(checkpoint) > wire.MaxStateBlobBytes {
-			e.discard()
-			return failure(request, "checkpoint_unavailable", "native checkpoint could not be committed", "unresolved")
-		}
-		if nativeFailed && response.Error != nil && response.Error.Code == "native_failure" {
-			if bytes.Equal(checkpoint, e.head.StateBlob) {
-				response.Error.Outcome = "rejected"
-			}
-		}
-	}
-	if !response.Success && response.Error != nil && response.Error.Outcome == wire.OutcomeRejected {
-		// Invalid unauthenticated packets must not consume durable request slots.
-		// This path is valid only before native work or after byte-identical export.
-		delete(e.data.Requests, request.RequestID)
-		if nativeFailed {
-			e.discard()
-		}
-		return response
-	}
-	// A lost AMQP acknowledgement does not enter this path: native output and
-	// its receipt are committed together and can be replayed by request ID.
-	// Only a native failure whose effects prevent safe continuation fences the
-	// affected session; other sessions sharing the campaign remain available.
-	if usedNative && !response.Success && response.Error != nil && response.Error.Outcome != wire.OutcomeRejected && (request.Method == wire.Open || request.Method == wire.Seal) {
-		s := e.data.Sessions[request.SessionRef]
-		s.UnresolvedRequestID = request.RequestID
-		e.data.Sessions[request.SessionRef] = s
-	}
-	if !e.metadataFits() {
-		e.discard()
-		return failure(request, "capacity", "native operation exceeded provider metadata capacity", "unresolved")
-	}
-	return e.commit(ctx, request, digest, response, checkpoint, nativeFailed)
-}
-
-func (e *Engine) authorizeIndex(index requestIndex, scope int) error {
-	if index.OperationID != scope {
-		return errors.New("request belongs to a different operation")
-	}
-	if index.SessionRef != "" && index.Method != wire.RevokeSession {
-		s, ok := e.data.Sessions[index.SessionRef]
-		if !ok || s.OperationID != scope || s.Revoked {
-			return errors.New("request session is unavailable or revoked")
-		}
-	}
-	return nil
-}
-
-func (e *Engine) authorize(request wire.Request) error {
-	if request.Namespace != "" && request.Namespace != e.key.Namespace || request.StateID != "" && request.StateID != e.key.StateID {
-		return errors.New("state scope does not match this owner")
-	}
-	switch request.Method {
-	case wire.BeginSession:
-		p, ok := e.data.Profiles[request.ProfileRef]
-		if !ok || p.OperationID != request.OperationScopeID {
-			return errors.New("profile does not belong to this operation")
-		}
-	case wire.Open, wire.Seal, wire.RevokeSession:
-		s, ok := e.data.Sessions[request.SessionRef]
-		if !ok || s.OperationID != request.OperationScopeID || request.ProfileRef != "" && request.ProfileRef != s.ProfileRef || s.Revoked && request.Method != wire.RevokeSession {
-			return errors.New("session is unavailable or does not belong to this operation")
-		}
-	}
-	return nil
-}
-
-func ordinaryRequestCount(data ownerData) int {
-	count := 0
-	for _, index := range data.Requests {
-		if index.Method != wire.RevokeSession {
-			count++
-		}
-	}
-	return count
-}
-
-func (e *Engine) metadataFits() bool { return metadataFitsData(e.data) }
-
-// Every live session reserves enough JSON space for its first immutable revoke
-// receipt, tombstone, and native-failure fence. Ordinary admission cannot spend
-// that capacity. Receipts use canonical UUIDs and fixed-length SHA-256 digests.
-func metadataFitsData(data ownerData) bool {
-	encoded, err := json.Marshal(data)
-	if err != nil {
-		return false
-	}
-	size := len(encoded)
-	for ref, s := range data.Sessions {
-		if s.Revoked {
-			continue
-		}
-		reserved := requestIndex{Digest: strings.Repeat("0", 64), OperationID: s.OperationID, Method: wire.RevokeSession, SessionRef: ref}
-		entry, err := json.Marshal(map[string]requestIndex{uuid.Nil.String(): reserved})
-		if err != nil {
-			return false
-		}
-		// Removing the two map braces and adding a comma costs len(entry)-1.
-		// This is conservative even when the current request map is empty.
-		size += len(entry) - 1 + len(`,"revoked":true`)
-		if s.UnresolvedRequestID == "" {
-			size += len(`,"unresolved_request_id":"00000000-0000-0000-0000-000000000000"`)
-		}
-		if size > wire.MaxProviderJSONBytes {
-			return false
-		}
-	}
-	return size <= wire.MaxProviderJSONBytes
-}
-
-// The bools report whether native state may have changed and whether the handle
-// must be recycled after the authoritative export has been recorded.
-func (e *Engine) perform(ctx context.Context, request wire.Request) (wire.Response, bool, bool) {
-	response := reply(request)
-	switch request.Method {
-	case wire.Describe:
-		response.ProviderJSON, _ = json.Marshal(e.Capabilities())
-	case wire.PrepareProfile:
-		if !isBeaconcryptScheme(request.Scheme) {
-			return failure(request, "invalid_input", "unsupported cryptographic scheme", "rejected"), false, false
-		}
-		if len(e.data.Profiles) >= e.config.MaxProfiles {
-			return failure(request, "capacity", "profile admission limit reached", "rejected"), false, false
-		}
+	if request.Method == wire.PrepareProfile {
 		// This provider has no request-selected identity or algorithm knobs.
 		var config map[string]json.RawMessage
-		if len(request.ProviderJSON) > 0 && (json.Unmarshal(request.ProviderJSON, &config) != nil || len(config) != 0) {
-			return failure(request, "invalid_input", "unsupported profile configuration", "rejected"), false, false
+		if !isBeaconcryptScheme(request.Scheme) || len(request.ProviderJSON) > 0 && (json.Unmarshal(request.ProviderJSON, &config) != nil || len(config) != 0) {
+			return failure(request, "invalid_input", "unsupported profile configuration", wire.OutcomeRejected)
 		}
-		profileRef := uuid.NewString()
-		e.data.Profiles[profileRef] = profile{OperationID: request.OperationScopeID}
-		// Version 2 adds the ML-DSA-65 key that Beaconcrypt 0.7 beacons pin to
-		// authenticate registration responses.
-		material, _ := json.Marshal(struct {
-			Version              int    `json:"version"`
-			ServerKID            string `json:"server_kid"`
-			ServerPublicKey      []byte `json:"server_public_key"`
-			ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
-		}{2, strconv.FormatUint(e.config.ServerKID, 10), e.data.IdentityPK, e.data.MLDSAPK})
-		enc, dec := bytes.Clone(material), bytes.Clone(material)
-		response.ProfileRef, response.Namespace, response.StateID = profileRef, e.key.Namespace, e.key.StateID
-		response.AgentConfig, response.EncKey, response.DecKey = material, &enc, &dec
-	case wire.BeginSession:
-		return e.begin(request)
-	case wire.Open:
-		s := e.data.Sessions[request.SessionRef]
-		advertised, err := e.factory.SenderKeyID(request.Message)
-		if err != nil || advertised != s.KeyID {
-			return failure(request, "route_mismatch", "packet does not belong to the routed session", "rejected"), false, false
-		}
-		update, err := e.native.Decrypt(request.Message)
-		if err != nil {
-			return nativeFailure(request, "native receive failed", err), true, true
-		}
-		if update.KeyID != s.KeyID {
-			return failure(request, "identity_mismatch", "authenticated sender differs from the routed session", "unresolved"), true, true
-		}
-		response.Message = update.Data
-	case wire.Seal:
-		s := e.data.Sessions[request.SessionRef]
-		update, err := e.native.Encrypt(s.KeyID, request.Message)
-		if err != nil {
-			return nativeFailure(request, "native send failed", err), true, true
-		}
-		if update.KeyID != s.KeyID {
-			return failure(request, "identity_mismatch", "native recipient differs from the routed session", "unresolved"), true, true
-		}
-		if len(update.Data) > MaxProviderMessageBytes {
-			return failure(request, "native_failure", "native send exceeded the complete frame limit", "unresolved"), true, true
-		}
-		response.Message = update.Data
-	case wire.RevokeSession:
-		s := e.data.Sessions[request.SessionRef]
-		s.Revoked = true
-		e.data.Sessions[request.SessionRef] = s
-		response.ProviderJSON = json.RawMessage(`{"revoked":true}`)
-	case wire.GetOperation:
-		index, ok := e.data.Requests[request.LookupRequestID]
-		if !ok {
-			return failure(request, "result_unavailable", "the original request outcome is unknown", "unresolved"), false, false
-		}
-		if err := e.authorizeIndex(index, request.OperationScopeID); err != nil {
-			return failure(request, "unavailable_session", err.Error(), "rejected"), false, false
-		}
-		saved, err := e.store.LookupResult(ctx, wire.LookupResultRequest{StateKey: e.key, RequestID: request.LookupRequestID, InputDigest: index.Digest})
-		if err != nil {
-			return failure(request, "result_unavailable", "the original result cannot be recovered", "unresolved"), false, false
-		}
-		response = e.restoreResponse(request, saved.Result)
-	default:
-		return failure(request, "invalid_input", "unsupported operation", "rejected"), false, false
 	}
-	return response, request.Method == wire.Open || request.Method == wire.Seal, false
+	op := e.operation(request.OperationScopeID)
+	if op == nil {
+		return failure(request, "owner_unavailable", "provider is closed", wire.OutcomeUnresolved)
+	}
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	defer op.rows.bind(ctx)()
+	switch request.Method {
+	case wire.PrepareProfile:
+		return e.prepareProfile(op, request)
+	case wire.BeginSession:
+		return e.beginSession(ctx, op, request)
+	case wire.Open, wire.Seal:
+		return e.message(ctx, op, request)
+	}
+	return failure(request, "invalid_input", "unsupported operation", wire.OutcomeRejected)
 }
 
-func (e *Engine) begin(request wire.Request) (wire.Response, bool, bool) {
-	if len(e.data.Sessions) >= e.config.MaxSessions {
-		return failure(request, "capacity", "session admission limit reached", "rejected"), false, false
+// ensure opens the operation's server, creating its identity only when create
+// is set. Opening reads exactly the identity row, which identifies it.
+func (e *Engine) ensure(op *operation, create bool) error {
+	if op.server != nil {
+		return nil
 	}
-	var initial struct {
+	server, err := e.factory.Open(op.rows, op.lineage)
+	identity := op.rows.readIDs()
+	if errors.Is(err, ErrMissingIdentity) && len(identity) == 1 && len(op.rows.absentReads()) == 1 {
+		if !create {
+			return errNotProvisioned
+		}
+		op.rows.createOnly = true
+		server, err = e.factory.Create(e.config.ServerKID, op.rows, op.lineage)
+		op.rows.createOnly = false
+		if err != nil {
+			// Another worker may have created the identity first.
+			server, err = e.factory.Open(op.rows, op.lineage)
+			identity = op.rows.readIDs()
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if len(identity) != 1 {
+		server.Close()
+		return errors.New("opening the server did not read exactly its identity row")
+	}
+	publicKey, err := server.IdentityPK()
+	if err != nil || len(publicKey) == 0 {
+		server.Close()
+		return errors.New("cannot obtain server identity")
+	}
+	mldsaKey, err := server.MLDSAPublicKey()
+	if err != nil || len(mldsaKey) == 0 {
+		server.Close()
+		return errors.New("cannot obtain server ML-DSA key")
+	}
+	op.server, op.identityID, op.identityPK, op.mldsaPK = server, identity[0], publicKey, mldsaKey
+	return nil
+}
+
+// prepareProfile returns the same material for every profile of an operation,
+// so it keeps no record and saves no result.
+func (e *Engine) prepareProfile(op *operation, request wire.Request) wire.Response {
+	if err := e.ensure(op, true); err != nil {
+		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
+	}
+	// Version 2 adds the ML-DSA-65 key that Beaconcrypt 0.7 beacons pin to
+	// authenticate registration responses.
+	material, _ := json.Marshal(struct {
+		Version              int    `json:"version"`
+		ServerKID            string `json:"server_kid"`
+		ServerPublicKey      []byte `json:"server_public_key"`
+		ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
+	}{2, strconv.FormatUint(e.config.ServerKID, 10), op.identityPK, op.mldsaPK})
+	response := reply(request)
+	response.ProfileRef, response.Namespace, response.StateID = profileRef(op.id), e.config.Namespace, op.identityID
+	// Builders read this material from agent_config; the API has no other
+	// field for it.
+	response.AgentConfig = material
+	return response
+}
+
+// requestDigest hashes the encoded request with transient authorization
+// cleared. It must keep producing the digests of results already saved in
+// Mythic, so the encoding is wire.Request's JSON and must not change.
+// encoding/json compacts RawMessage whitespace; member order and values still
+// affect the digest, so retries must preserve their original input.
+func requestDigest(r wire.Request) (string, error) {
+	r.AuthContext = ""
+	data, err := json.Marshal(r)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// savedResult returns the result saved for an identical earlier request, a
+// failure for a reused request ID or an unreachable store, or nil when the
+// request is new.
+func (e *Engine) savedResult(ctx context.Context, stateID string, request wire.Request, digest string) *wire.Response {
+	saved, err := e.store.LookupResult(ctx, wire.LookupResultRequest{StateKey: wire.StateKey{Namespace: e.config.Namespace, StateID: stateID}, RequestID: request.RequestID, InputDigest: digest})
+	var response wire.Response
+	switch {
+	case err == nil:
+		response = restoreResponse(request, saved.Result)
+	case errors.Is(err, wire.ErrRequestConflict):
+		response = failure(request, "request_conflict", "request ID has different immutable input", wire.OutcomeRejected)
+	case errors.Is(err, wire.ErrNotFound):
+		return nil
+	default:
+		response = failure(request, "storage_unavailable", "cannot determine the prior request outcome", wire.OutcomeUnresolved)
+	}
+	return &response
+}
+
+// definite reports whether a storage error proves that nothing was applied.
+func definite(err error) bool {
+	return errors.Is(err, wire.ErrPreconditionFailed) || errors.Is(err, wire.ErrRequestConflict) || errors.Is(err, wire.ErrInvalidInput) || errors.Is(err, wire.ErrNotFound)
+}
+
+// settle turns a finished server call into a response. A result the store
+// saved wins over the call's own output. An uncertain commit is reconciled
+// through get_result. retry reports a commit that found a row changed by
+// another writer; nothing was applied and the step can run again.
+func (e *Engine) settle(ctx context.Context, op *operation, request wire.Request, digest, resultRow string, output []byte, err error) (response wire.Response, retry bool) {
+	outcome := op.rows.outcome
+	switch {
+	case outcome.cached != nil:
+		return restoreResponse(request, outcome.cached), false
+	case outcome.result != nil:
+		// The commit applied, so its saved result stands even if the library
+		// reported a later error.
+		return restoreResponse(request, outcome.result), false
+	case err == nil:
+		return restoreResponse(request, output), false
+	case !outcome.sent || outcome.err == nil:
+		// The call failed before its commit: a storage read or a native error.
+		// Nothing was applied, but the cause may be transient.
+		return failure(request, "native_failure", "operation failed before its commit", wire.OutcomeUnresolved), false
+	case errors.Is(outcome.err, wire.ErrPreconditionFailed):
+		return wire.Response{}, true
+	case errors.Is(outcome.err, wire.ErrRequestConflict):
+		return failure(request, "request_conflict", "request ID has different immutable input", wire.OutcomeRejected), false
+	case definite(outcome.err):
+		return failure(request, "storage_rejected", "storage refused the operation commit", wire.OutcomeRejected), false
+	}
+	if saved := e.savedResult(ctx, resultRow, request, digest); saved != nil {
+		return *saved, false
+	}
+	return failure(request, "storage_unavailable", "operation commit remains unresolved", wire.OutcomeUnresolved), false
+}
+
+func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.Request) wire.Response {
+	if request.ProfileRef != profileRef(op.id) {
+		return failure(request, "unavailable_profile", "profile does not belong to this operation", wire.OutcomeRejected)
+	}
+	var staging struct {
 		Action    string `json:"action"`
 		SessionID string `json:"session_id"`
 		Data      string `json:"data"`
 	}
-	if json.Unmarshal(request.Message, &initial) != nil || initial.Action != "staging" || strings.TrimSpace(initial.SessionID) == "" || len(initial.SessionID) > 1024 {
-		return failure(request, "invalid_input", "invalid staging request", "rejected"), false, false
+	if json.Unmarshal(request.Message, &staging) != nil || staging.Action != "staging" || strings.TrimSpace(staging.SessionID) == "" || len(staging.SessionID) > 1024 {
+		return failure(request, "invalid_input", "invalid staging request", wire.OutcomeRejected)
 	}
-	registration, err := base64.StdEncoding.Strict().DecodeString(initial.Data)
+	registration, err := base64.StdEncoding.Strict().DecodeString(staging.Data)
 	if err != nil || len(registration) == 0 {
-		return failure(request, "invalid_input", "invalid registration encoding", "rejected"), false, false
+		return failure(request, "invalid_input", "invalid registration encoding", wire.OutcomeRejected)
 	}
-	ref := uuid.NewString()
-	// Preflight the complete successful mapping, including the largest possible
-	// key ID and the request's eventual session reference, before registration.
-	e.data.Sessions[ref] = session{OperationID: request.OperationScopeID, ProfileRef: request.ProfileRef, KeyID: ^uint64(0)}
-	index := e.data.Requests[request.RequestID]
-	index.SessionRef = ref
-	e.data.Requests[request.RequestID] = index
-	removeProvisional := func() {
-		delete(e.data.Sessions, ref)
-		index.SessionRef = ""
-		e.data.Requests[request.RequestID] = index
+	if op.full {
+		return failure(request, "capacity", "session limit reached", wire.OutcomeRejected)
 	}
-	if !e.metadataFits() {
-		removeProvisional()
-		return failure(request, "capacity", "session metadata admission limit reached", "rejected"), false, false
+	if err := e.ensure(op, false); err != nil {
+		if errors.Is(err, errNotProvisioned) {
+			return failure(request, "unavailable_profile", "operation has no prepared profile", wire.OutcomeRejected)
+		}
+		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
 	}
-	message, _ := json.Marshal(struct {
+	if request.StateID != "" && request.StateID != op.identityID {
+		return failure(request, "unavailable_profile", "profile state does not belong to this operation", wire.OutcomeRejected)
+	}
+	digest, err := requestDigest(request)
+	if err != nil {
+		return failure(request, "invalid_input", "cannot digest request", wire.OutcomeRejected)
+	}
+	// The result is saved against the identity row, which exists before any
+	// registration.
+	if saved := e.savedResult(ctx, op.identityID, request, digest); saved != nil {
+		return *saved
+	}
+	initial, _ := json.Marshal(struct {
 		Action    string `json:"action"`
 		Status    string `json:"status"`
 		UUID      string `json:"uuid"`
 		SessionID string `json:"session_id"`
-	}{"staging", "success", request.NextUUID, initial.SessionID})
-	registered, err := e.native.Register(registration, message)
-	if err != nil {
-		removeProvisional()
-		return nativeFailure(request, "native registration failed", err), true, true
-	}
-	if len(registered.Data) == 0 {
-		removeProvisional()
-		return failure(request, "native_failure", "native registration omitted its response", "unresolved"), true, true
-	}
-	// Never let a reused native key ID make an old opaque reference alias a
-	// replacement ratchet. The previous incarnation becomes unavailable.
-	for oldRef, old := range e.data.Sessions {
-		if oldRef != ref && old.KeyID == registered.KeyID {
-			old.Revoked = true
-			e.data.Sessions[oldRef] = old
+	}{"staging", "success", request.NextUUID, staging.SessionID})
+	var refused, malformed, full, completing bool
+	var problem string
+	output, err := op.server.RegistrationTransaction(func(session Session) (Decision, error) {
+		accepted, err := session.AcceptRegistration(registration)
+		if errors.Is(err, ErrInvalidRegistration) {
+			malformed = true
 		}
+		if err != nil {
+			return Decision{}, err
+		}
+		if !accepted {
+			// The library refuses an unauthentic registration and one whose
+			// replay marker exists: accepted before, possibly by an attempt
+			// interrupted before completion.
+			refused = true
+			return Decision{Data: []byte{}}, nil
+		}
+		return Decision{Continue: true}, nil
+	}, func(session Session, _ []byte) ([]byte, error) {
+		// Completion runs only after acceptance has committed.
+		completing = true
+		transition, err := session.CompleteRegistration(initial)
+		if err != nil {
+			return nil, err
+		}
+		if !transition.HasMessage || len(transition.Data) == 0 {
+			problem = "native registration produced no response"
+			return nil, errRejected
+		}
+		if e.config.MaxSessions > 0 && (transition.KeyID <= e.config.ServerKID || transition.KeyID-e.config.ServerKID > uint64(e.config.MaxSessions)) {
+			full = true
+			return nil, errRejected
+		}
+		// Completion reads the allocator and the new peer's row, which must be
+		// absent. That row is the session's state.
+		created := op.rows.absentReads()
+		if len(created) != 1 {
+			problem = "registration did not create exactly one peer row"
+			return nil, errRejected
+		}
+		outer, _ := json.Marshal(struct {
+			Action    string `json:"action"`
+			UUID      string `json:"uuid"`
+			SessionID string `json:"session_id"`
+			Data      string `json:"data"`
+		}{"staging", request.NextUUID, staging.SessionID, base64.StdEncoding.EncodeToString(transition.Data)})
+		response := reply(request)
+		response.AuthContext = ""
+		response.ProfileRef, response.SessionRef, response.Namespace, response.StateID, response.Message = request.ProfileRef, sessionRef(transition.KeyID), e.config.Namespace, created[0], outer
+		encoded, err := json.Marshal(response)
+		if err != nil || len(encoded) > wire.MaxResultBytes {
+			problem = "registration result cannot be saved"
+			return nil, errRejected
+		}
+		op.rows.attach(wire.ResultRecord{StateID: op.identityID, RequestID: request.RequestID, InputDigest: digest, Result: encoded})
+		return encoded, nil
+	})
+	// Apart from a malformed registration, each refusal below follows an
+	// acceptance that committed or was refused, so the registration cannot be
+	// used again: the agent must register anew.
+	switch {
+	case malformed:
+		return failure(request, "invalid_input", "invalid registration", wire.OutcomeRejected)
+	case refused:
+		return failure(request, "registration_refused", "registration is not authentic or was already accepted; the agent must register again", wire.OutcomeRejected)
+	case full:
+		op.full = true
+		return failure(request, "capacity", "session limit reached", wire.OutcomeRejected)
+	case problem != "":
+		return failure(request, "native_failure", problem, wire.OutcomeRejected)
+	case completing && err != nil && !op.rows.outcome.sent:
+		return failure(request, "registration_failed", "registration failed after acceptance; the agent must register again", wire.OutcomeRejected)
 	}
-	e.data.Sessions[ref] = session{OperationID: request.OperationScopeID, ProfileRef: request.ProfileRef, KeyID: registered.KeyID}
-	outer, _ := json.Marshal(struct {
-		Action    string `json:"action"`
-		UUID      string `json:"uuid"`
-		SessionID string `json:"session_id"`
-		Data      string `json:"data"`
-	}{"staging", request.NextUUID, initial.SessionID, base64.StdEncoding.EncodeToString(registered.Data)})
-	response := reply(request)
-	response.SessionRef, response.Namespace, response.StateID, response.Message = ref, e.key.Namespace, e.key.StateID, outer
-	return response, true, false
+	response, retry := e.settle(ctx, op, request, digest, op.identityID, output, err)
+	if retry {
+		// Another writer changed a registration row; this registration's
+		// acceptance may already have consumed it.
+		return failure(request, "registration_conflict", "registration conflicted with a concurrent writer; the agent must register again", wire.OutcomeRejected)
+	}
+	return response
 }
 
-func (e *Engine) restoreResponse(request wire.Request, raw json.RawMessage) wire.Response {
+func (e *Engine) message(ctx context.Context, op *operation, request wire.Request) wire.Response {
+	keyID, ok := sessionKeyID(request.SessionRef)
+	if !ok || !validRowStateID(request.StateID) || request.Namespace != e.config.Namespace || request.ProfileRef != "" && request.ProfileRef != profileRef(op.id) {
+		return failure(request, "unavailable_session", "session reference is not valid for this operation", wire.OutcomeRejected)
+	}
+	if err := e.ensure(op, false); err != nil {
+		if errors.Is(err, errNotProvisioned) {
+			return failure(request, "unavailable_session", "operation has no sessions", wire.OutcomeRejected)
+		}
+		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
+	}
+	digest, err := requestDigest(request)
+	if err != nil {
+		return failure(request, "invalid_input", "cannot digest request", wire.OutcomeRejected)
+	}
+	// Results are saved against the session's own row.
+	if saved := e.savedResult(ctx, request.StateID, request, digest); saved != nil {
+		return *saved
+	}
+	native := func(session Session) (Transition, error) { return session.Encrypt(keyID, request.Message) }
+	rejection := "send_rejected"
+	if request.Method == wire.Open {
+		advertised, err := e.factory.SenderKeyID(request.Message)
+		if err != nil || advertised != keyID {
+			return failure(request, "route_mismatch", "packet does not belong to the routed session", wire.OutcomeRejected)
+		}
+		native = func(session Session) (Transition, error) { return session.Decrypt(request.Message) }
+		rejection = "authentication_failed"
+	}
+	for range commitAttempts {
+		var refusal *wire.Response
+		refuse := func(code, message string) {
+			response := failure(request, code, message, wire.OutcomeRejected)
+			refusal = &response
+		}
+		output, err := op.server.Transaction(func(session Session) ([]byte, error) {
+			transition, err := native(session)
+			if err != nil {
+				return nil, err
+			}
+			// A step that reads a row reads exactly the row the session
+			// reference names, and one with any effect must have read it. A
+			// state ID of another session, or of another operation's lineage,
+			// fails here and nothing is committed. The library rejects some
+			// input, such as an oversized message, before reading any row.
+			reads := op.rows.readIDs()
+			if len(reads) > 1 || len(reads) == 1 && reads[0] != request.StateID || len(reads) == 0 && (transition.HasMessage || transition.Changed) {
+				refuse("unavailable_session", "session state does not match its reference")
+				return nil, errRejected
+			}
+			if transition.HasMessage && transition.KeyID != keyID {
+				refuse("identity_mismatch", "authenticated peer differs from the routed session")
+				return nil, errRejected
+			}
+			response := reply(request)
+			response.SessionRef, response.Namespace, response.StateID = request.SessionRef, request.Namespace, request.StateID
+			switch {
+			case transition.HasMessage && len(transition.Data) <= MaxProviderMessageBytes:
+				response.Message = transition.Data
+			case transition.Changed:
+				// The step consumed a key without a usable message. Its state
+				// change is saved with this failure; the session continues.
+				response = failure(request, "native_failure", "native step changed state without a usable message", wire.OutcomeRejected)
+			default:
+				// An unchanged rejection, such as a replayed or forged frame,
+				// has nothing to commit.
+				refuse(rejection, "native library rejected the message")
+				return []byte{}, nil
+			}
+			response.AuthContext = ""
+			encoded, err := json.Marshal(response)
+			if err != nil || len(encoded) > wire.MaxResultBytes {
+				return nil, errors.New("operation result cannot be saved")
+			}
+			op.rows.attach(wire.ResultRecord{StateID: request.StateID, RequestID: request.RequestID, InputDigest: digest, Result: encoded})
+			return encoded, nil
+		})
+		if refusal != nil {
+			return *refusal
+		}
+		response, retry := e.settle(ctx, op, request, digest, request.StateID, output, err)
+		if !retry {
+			return response
+		}
+	}
+	return failure(request, "storage_conflict", "session state kept changing during the request", wire.OutcomeUnresolved)
+}
+
+func restoreResponse(request wire.Request, raw json.RawMessage) wire.Response {
 	var response wire.Response
 	if json.Unmarshal(raw, &response) != nil || response.APIVersion != wire.APIVersion || response.OperationScopeID != request.OperationScopeID {
-		return failure(request, "invalid_result", "saved request result is invalid", "unresolved")
+		return failure(request, "invalid_result", "saved request result is invalid", wire.OutcomeUnresolved)
 	}
 	if id, err := uuid.Parse(response.RequestID); err != nil || id.String() != response.RequestID {
-		return failure(request, "invalid_result", "saved request identifier is invalid", "unresolved")
+		return failure(request, "invalid_result", "saved request identifier is invalid", wire.OutcomeUnresolved)
 	}
 	response.RequestID, response.AuthContext = request.RequestID, request.AuthContext
 	if !response.Success {
 		if response.Error == nil || response.Error.Code == "" || response.Error.Outcome != "" && response.Error.Outcome != wire.OutcomeRejected && response.Error.Outcome != wire.OutcomeUnresolved {
-			return failure(request, "invalid_result", "saved failure is invalid", "unresolved")
+			return failure(request, "invalid_result", "saved failure is invalid", wire.OutcomeUnresolved)
 		}
 		// Validate checks payload bounds and routing only on successful replies.
 		// Check those fields independently before preserving a business failure.
 		check := response
 		check.Success, check.Error = true, nil
 		checkRequest := request
-		checkRequest.Method = wire.GetOperation
+		checkRequest.Method = ""
 		if err := check.Validate(checkRequest); err != nil {
-			return failure(request, "invalid_result", "saved failure does not match", "unresolved")
+			return failure(request, "invalid_result", "saved failure does not match", wire.OutcomeUnresolved)
 		}
 	} else if err := response.Validate(request); err != nil {
-		return failure(request, "invalid_result", "saved request result does not match", "unresolved")
+		return failure(request, "invalid_result", "saved request result does not match", wire.OutcomeUnresolved)
 	}
 	return response
 }
 
-func (e *Engine) commit(ctx context.Context, request wire.Request, digest string, response wire.Response, checkpoint []byte, retire bool) wire.Response {
-	response.AuthContext = ""
-	encoded, err := json.Marshal(response)
-	if err != nil || len(encoded) > wire.MaxResultBytes {
-		e.discard()
-		return failure(request, "result_unavailable", "operation result cannot be committed", "unresolved")
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
 	}
-	metadata, err := json.Marshal(e.data)
-	if err != nil {
-		e.discard()
-		return failure(request, "result_unavailable", "owner metadata cannot be committed", "unresolved")
+	e.closed = true
+	operations := make([]*operation, 0, len(e.operations))
+	for _, op := range e.operations {
+		operations = append(operations, op)
 	}
-	committed, err := e.store.Commit(ctx, wire.CommitStateRequest{StateKey: e.key, ExpectedRevision: e.head.Revision, OwnerEpoch: e.head.OwnerEpoch,
-		RequestID: request.RequestID, InputDigest: digest, StateBlob: checkpoint, ProviderJSON: metadata, Result: encoded})
-	if err != nil {
-		e.discard()
-		if errors.Is(err, wire.ErrStaleWriter) {
-			e.fenced = true
+	e.mu.Unlock()
+	for _, op := range operations {
+		op.mu.Lock()
+		if op.server != nil {
+			op.server.Close()
+			op.server = nil
 		}
-		saved, lookupErr := e.store.LookupResult(ctx, wire.LookupResultRequest{StateKey: e.key, RequestID: request.RequestID, InputDigest: digest})
-		if lookupErr == nil {
-			return e.restoreResponse(request, saved.Result)
-		}
-		if errors.Is(err, wire.ErrRequestConflict) || errors.Is(lookupErr, wire.ErrRequestConflict) {
-			return failure(request, "request_conflict", "request ID has different immutable input", "rejected")
-		}
-		return failure(request, "storage_unavailable", "operation commit remains unresolved", "unresolved")
+		op.mu.Unlock()
 	}
-	if committed.Cached {
-		e.discard()
-		return e.restoreResponse(request, committed.Result)
-	}
-	e.head.StateBlob, e.head.ProviderJSON, e.head.Revision = bytes.Clone(checkpoint), bytes.Clone(metadata), committed.Revision
-	if retire {
-		e.discard()
-	}
-	return e.restoreResponse(request, committed.Result)
 }

@@ -35,13 +35,13 @@ and are not printed or stored in reports.
 
 Use `--api-token-file /path/to/token` to run under an existing operation bot
 instead. This keeps the operator's current operation unchanged and lets tests
-use a fresh campaign with its own provider state and admission budget. The token
+use a fresh operation with its own provider identity and session limit. The token
 needs `payload.write`, `task.write`, `callback.read`, `response.read`, `file.write`,
 `c2.write`, `mythic.read`, and `operation.read`. Store it in a file readable only by
 its owner, and revoke the temporary token after the run. The script does not
-create operations or issue tokens. A campaign that has reached its provider's
-retained-request limit cannot admit another payload profile; select a fresh test
-campaign instead of resetting live callbacks.
+create operations or issue tokens. An operation that has reached the provider's
+`BEACONCRYPT_MAX_SESSIONS` limit, if one is set, cannot register another agent;
+select a fresh test operation instead of resetting live callbacks.
 
 The default runs three simultaneous real agents and three `pwd` task/response
 exchanges per agent. `--agents 1` through `--agents 3` and `--messages 1` through
@@ -223,7 +223,7 @@ python3 integration/poseidon/installed/test_poseidon.py --insecure \
 ```
 
 Add `--matrix` to multiply these sizes by all nine agent/message-count cells,
-and repeat with `--beaconcrypt-backend wasm` and a fresh campaign. For the P2P
+and repeat with `--beaconcrypt-backend wasm` and a fresh operation. For the P2P
 encryption matrix, including mixed children:
 
 ```sh
@@ -271,10 +271,10 @@ These are logical task and response sizes, not a promise that each value is one
 wire frame. Poseidon normally splits user output into 512,000-byte chunks, and
 HTTP polling and P2P delegation can aggregate multiple chunks or agents into a
 larger envelope. The tests do not change chunking, profile containers, or message
-limits. The provider defaults to Beaconcrypt's inclusive 32 MiB complete encoded-frame
-limit; `BEACONCRYPT_MAX_MESSAGE_BYTES` may lower that admission limit. Task JSON,
+limits. The provider uses Beaconcrypt's inclusive 32 MiB complete encoded-frame
+limit, which is fixed. Task JSON,
 P2P delegation, authentication, CBOR framing, and base64 can make a logical
 value substantially larger on the wire. Other transport bounds also apply. Any
 limit failures remain failures in the report; they are not silently skipped or
 treated as successful delivery. Use fresh test
-campaigns, retain evidence, and revoke temporary bot tokens after the run.
+operations, retain evidence, and revoke temporary bot tokens after the run.

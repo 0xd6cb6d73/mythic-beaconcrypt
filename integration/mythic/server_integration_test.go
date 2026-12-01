@@ -82,7 +82,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	if err := db.Get(&operatorID, `SELECT id FROM operator WHERE username=$1`, env["MYTHIC_ADMIN_USER"]); err != nil {
 		t.Fatal(err)
 	}
-	providerEnv := map[string]string{"RABBITMQ_URL": brokerURL, "BEACONCRYPT_PROVIDER_NAME": providerName, "BEACONCRYPT_NAMESPACE": "beaconcrypt-e2e", "BEACONCRYPT_STATE_ID": "server", "BEACONCRYPT_RPC_TIMEOUT": "20s", "DEBUG_LEVEL": "warning"}
+	providerEnv := map[string]string{"RABBITMQ_URL": brokerURL, "BEACONCRYPT_PROVIDER_NAME": providerName, "BEACONCRYPT_NAMESPACE": "beaconcrypt-e2e", "BEACONCRYPT_RPC_TIMEOUT": "20s", "DEBUG_LEVEL": "warning"}
 	providerProcess := startE2EProcess(t, ctx, providerBinary, nil, providerEnv)
 	waitE2EProviderReady(t, ctx, brokerURL, providerProcess, providerName)
 	awaitE2E(t, ctx, providerProcess, func() bool {
@@ -91,7 +91,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	}, "actual provider capability registration")
 	var stateCount int
 	if err = db.Get(&stateCount, `SELECT count(*) FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1`, providerName); err != nil || stateCount != 0 {
-		t.Fatalf("provider startup must not create a shared campaign owner: count=%d err=%v", stateCount, err)
+		t.Fatalf("provider startup must not create any state: count=%d err=%v", stateCount, err)
 	}
 	auth := rabbitmq.RabbitMQAuthContext{OperationID: operationID, OperatorID: operatorID}
 	keys, err := rabbitmq.PrepareCryptoProviderKeys("provider:"+providerName+":beaconcrypt", operationID, auth)
@@ -108,8 +108,9 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	t.Cleanup(func() { _ = parentConnection.CloseDeadline(time.Now().Add(time.Second)) })
 	profile := loadE2EProfile(t, db, *keys.BindingID)
 	kid, material := profile.kid, profile.material
-	if profile.stateID != "server/campaign/"+strconv.Itoa(operationID) {
-		t.Fatalf("profile did not select its campaign owner: state_id=%q", profile.stateID)
+	// The profile's state is the operation's identity row.
+	if !strings.HasPrefix(profile.stateID, "bc/") || profile.namespace != "beaconcrypt-e2e" {
+		t.Fatalf("profile did not name its operation's identity row: %s/%s", profile.namespace, profile.stateID)
 	}
 	firstBeforeOtherCampaign := loadE2EState(t, db, providerName, profile.namespace, profile.stateID)
 	var otherOperationID int
@@ -122,25 +123,26 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 		t.Fatalf("second campaign profile preparation failed: %v", err)
 	}
 	otherProfile := loadE2EProfile(t, db, *otherKeys.BindingID)
-	if otherProfile.stateID != "server/campaign/"+strconv.Itoa(otherOperationID) || profile.namespace != otherProfile.namespace || profile.stateID == otherProfile.stateID || bytes.Equal(material.ServerPublicKey, otherProfile.material.ServerPublicKey) {
-		t.Fatal("campaigns must have distinct stored owners and native server identities")
+	if !strings.HasPrefix(otherProfile.stateID, "bc/") || profile.namespace != otherProfile.namespace || profile.stateID == otherProfile.stateID || bytes.Equal(material.ServerPublicKey, otherProfile.material.ServerPublicKey) {
+		t.Fatal("operations must have distinct identity rows and native server identities")
 	}
 	otherInitial := loadE2EState(t, db, providerName, otherProfile.namespace, otherProfile.stateID)
 	if bytes.Equal(firstBeforeOtherCampaign.stateBlob, otherInitial.stateBlob) {
-		t.Fatal("campaigns shared their native checkpoint")
+		t.Fatal("operations shared their identity row")
 	}
-	if err = db.Get(&stateCount, `SELECT count(*) FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1`, providerName); err != nil || stateCount != 2 {
-		t.Fatalf("expected one native owner per campaign: count=%d err=%v", stateCount, err)
+	// Each identity is an identity row and an allocator row.
+	if err = db.Get(&stateCount, `SELECT count(*) FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1`, providerName); err != nil || stateCount != 4 {
+		t.Fatalf("expected two rows per operation identity: count=%d err=%v", stateCount, err)
 	}
 	assertE2EStateUnchanged(t, db, providerName, profile.namespace, profile.stateID, firstBeforeOtherCampaign)
-	// Independent builds in the same campaign share its native owner.
+	// Independent builds in the same operation share its native identity.
 	sameCampaignKeys, err := rabbitmq.PrepareCryptoProviderKeys("provider:"+providerName+":beaconcrypt", operationID, auth)
 	if err != nil || sameCampaignKeys.BindingID == nil {
 		t.Fatalf("same-campaign profile preparation failed: %v", err)
 	}
 	sameCampaignProfile := loadE2EProfile(t, db, *sameCampaignKeys.BindingID)
-	if sameCampaignProfile.stateID != profile.stateID || !bytes.Equal(sameCampaignProfile.material.ServerPublicKey, material.ServerPublicKey) || sameCampaignProfile.profileRef == profile.profileRef {
-		t.Fatal("builds in one campaign must share an owner while retaining distinct profiles")
+	if *sameCampaignKeys.BindingID == *keys.BindingID || sameCampaignProfile.stateID != profile.stateID || !bytes.Equal(sameCampaignProfile.material.ServerPublicKey, material.ServerPublicKey) {
+		t.Fatal("builds in one operation must share its identity while keeping distinct profile bindings")
 	}
 	payloadID, payloadUUID, c2Name := seedE2EPayload(t, db, operationID, operatorID, providerName, *keys.BindingID)
 	first := registerE2EClient(t, ctx, client, endpoint, c2Name, payloadUUID, kid, material)
@@ -158,7 +160,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	_, otherPayloadUUID, otherC2Name := seedE2EPayload(t, db, otherOperationID, operatorID, providerName, *otherKeys.BindingID)
 	otherFirst := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material)
 	otherSecond := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material)
-	otherBeforeFirstMessages := loadE2EState(t, db, providerName, otherProfile.namespace, otherProfile.stateID)
+	otherBeforeFirstMessages := loadE2EState(t, db, providerName, otherProfile.namespace, e2eSessionStateID(t, db, otherFirst))
 	blob := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0, 255, 128, 1, '\n', '{', '}', 42}, 8192))
 	for i, tracking := range []string{"first poll", blob, "final poll before restart"} {
 		reply := first.exchange(t, ctx, client, endpoint, c2Name, map[string]interface{}{"action": "get_tasking", "tasking_size": -1, "get_delegate_tasks": false, "tracking": tracking})
@@ -174,18 +176,22 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	if err = db.Get(&host, `SELECT host FROM callback WHERE agent_callback_id=$1`, first.callbackUUID); err != nil || host != "UPDATED-E2E-HOST" {
 		t.Fatalf("callback update did not reach PostgreSQL: host=%q err=%v", host, err)
 	}
-	assertE2EStateUnchanged(t, db, providerName, otherProfile.namespace, otherProfile.stateID, otherBeforeFirstMessages)
-	assertE2ECampaignRejection(t, db, providerName, profile, otherProfile, first, operationID, otherOperationID)
+	assertE2EStateUnchanged(t, db, providerName, otherProfile.namespace, e2eSessionStateID(t, db, otherFirst), otherBeforeFirstMessages)
+	assertE2ECampaignRejection(t, db, providerName, profile, otherProfile, first, otherFirst, operationID, otherOperationID)
 	wrongScope := rabbitmq.MythicRPCCallbackEncryptBytes(rabbitmq.MythicRPCCallbackEncryptBytesMessage{AgentCallbackID: first.callbackUUID, C2Profile: c2Name, Message: []byte("cross-campaign input")}, otherAuth)
 	if wrongScope.Success {
 		t.Fatal("real Mythic accepted a callback operation from another campaign")
 	}
 	assertE2ECampaignCheckpointIsolation(t, ctx, db, providerProcess, client, endpoint, providerName, profile, otherProfile, first, otherFirst, c2Name, otherC2Name)
-	// Both campaigns run multiple live agents concurrently; their checkpoints
+	// Both operations run multiple live agents concurrently; each session row
 	// must advance independently without mixing session identities or replies.
 	// The normal serial Mythic storage consumer may serialize their storage RPCs.
-	firstBeforeConcurrent := loadE2EState(t, db, providerName, profile.namespace, profile.stateID)
-	otherBeforeConcurrent := loadE2EState(t, db, providerName, otherProfile.namespace, otherProfile.stateID)
+	sessions := map[*e2eAgent]string{}
+	before := map[*e2eAgent]e2eStoredState{}
+	for _, agent := range []*e2eAgent{first, second, otherFirst, otherSecond} {
+		sessions[agent] = e2eSessionStateID(t, db, agent)
+		before[agent] = loadE2EState(t, db, providerName, profile.namespace, sessions[agent])
+	}
 	var exchanges sync.WaitGroup
 	for i, item := range []struct {
 		agent *e2eAgent
@@ -208,9 +214,10 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	assertE2EStateAdvanced(t, db, providerName, profile.namespace, profile.stateID, firstBeforeConcurrent)
-	assertE2EStateAdvanced(t, db, providerName, otherProfile.namespace, otherProfile.stateID, otherBeforeConcurrent)
-	assertE2EStore(t, db, providerName, 1)
+	for agent, stateID := range sessions {
+		assertE2EStateAdvanced(t, db, providerName, profile.namespace, stateID, before[agent])
+	}
+	assertE2EStore(t, db, providerName, sessions)
 	providerProcess.stop(t)
 	waitE2EProviderQueuesReleased(t, ctx, brokerURL, providerName)
 	restored := startE2EProcess(t, ctx, providerBinary, nil, providerEnv)
@@ -270,7 +277,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	if final["tracking"] != "HTTP still works after binary APIs" {
 		t.Fatal("HTTP/native state diverged after byte APIs")
 	}
-	assertE2EStore(t, db, providerName, 2)
+	assertE2EStore(t, db, providerName, sessions)
 	var callbacks, stages int
 	if err = db.Get(&callbacks, `SELECT count(*) FROM callback WHERE registered_payload_id=$1`, payloadID); err != nil {
 		t.Fatal(err)
@@ -481,13 +488,23 @@ func loadE2EProfile(t *testing.T, db *sqlx.DB, bindingID string) e2eProfile {
 
 type e2eStoredState struct {
 	stateBlob, providerJSON []byte
-	epoch, revision         int64
+	revision                int64
+}
+
+// e2eSessionStateID returns the session row of an agent's binding.
+func e2eSessionStateID(t *testing.T, db *sqlx.DB, agent *e2eAgent) string {
+	t.Helper()
+	var stateID string
+	if err := db.Get(&stateID, `SELECT state_id FROM crypto_provider_binding WHERE id=$1`, agent.stageUUID); err != nil || !strings.HasPrefix(stateID, "bc/") {
+		t.Fatalf("session binding has no session row: %q %v", stateID, err)
+	}
+	return stateID
 }
 
 func loadE2EState(t *testing.T, db *sqlx.DB, name, namespace, stateID string) e2eStoredState {
 	t.Helper()
 	var state e2eStoredState
-	if err := db.QueryRow(`SELECT s.state_blob,s.provider_json,s.owner_epoch,s.revision FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1 AND s.namespace=$2 AND s.state_id=$3`, name, namespace, stateID).Scan(&state.stateBlob, &state.providerJSON, &state.epoch, &state.revision); err != nil {
+	if err := db.QueryRow(`SELECT s.state_blob,s.provider_json,s.revision FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1 AND s.namespace=$2 AND s.state_id=$3`, name, namespace, stateID).Scan(&state.stateBlob, &state.providerJSON, &state.revision); err != nil {
 		t.Fatal(err)
 	}
 	return state
@@ -496,31 +513,32 @@ func loadE2EState(t *testing.T, db *sqlx.DB, name, namespace, stateID string) e2
 func assertE2EStateUnchanged(t *testing.T, db *sqlx.DB, name, namespace, stateID string, before e2eStoredState) {
 	t.Helper()
 	after := loadE2EState(t, db, name, namespace, stateID)
-	if after.epoch != before.epoch || after.revision != before.revision || !bytes.Equal(after.stateBlob, before.stateBlob) || !bytes.Equal(after.providerJSON, before.providerJSON) {
-		t.Fatal("another campaign's operation changed this campaign's persisted state")
+	if after.revision != before.revision || !bytes.Equal(after.stateBlob, before.stateBlob) || !bytes.Equal(after.providerJSON, before.providerJSON) {
+		t.Fatal("another session's or operation's traffic changed this row")
 	}
 }
 
 func assertE2EStateAdvanced(t *testing.T, db *sqlx.DB, name, namespace, stateID string, before e2eStoredState) {
 	t.Helper()
 	after := loadE2EState(t, db, name, namespace, stateID)
-	if after.epoch != before.epoch || after.revision <= before.revision || bytes.Equal(after.stateBlob, before.stateBlob) {
-		t.Fatal("campaign did not commit its own native ratchet changes")
+	if after.revision <= before.revision || bytes.Equal(after.stateBlob, before.stateBlob) {
+		t.Fatal("session did not commit its own native ratchet changes")
 	}
 }
 
-func assertE2ECampaignRejection(t *testing.T, db *sqlx.DB, name string, first, other e2eProfile, agent *e2eAgent, operationID, otherOperationID int) {
+func assertE2ECampaignRejection(t *testing.T, db *sqlx.DB, name string, first, other e2eProfile, agent *e2eAgent, otherAgent *e2eAgent, operationID, otherOperationID int) {
 	t.Helper()
 	var sessionRef string
 	if err := db.Get(&sessionRef, `SELECT session_ref FROM crypto_provider_binding WHERE id=$1`, agent.stageUUID); err != nil {
 		t.Fatal(err)
 	}
-	beforeFirst := loadE2EState(t, db, name, first.namespace, first.stateID)
-	beforeOther := loadE2EState(t, db, name, other.namespace, other.stateID)
+	firstSession, otherSession := e2eSessionStateID(t, db, agent), e2eSessionStateID(t, db, otherAgent)
+	beforeFirst := loadE2EState(t, db, name, first.namespace, firstSession)
+	beforeOther := loadE2EState(t, db, name, other.namespace, otherSession)
 	for _, request := range []provider.Request{
-		{OperationScopeID: otherOperationID, Method: provider.Seal, ProfileRef: first.profileRef, SessionRef: sessionRef, Namespace: first.namespace, StateID: first.stateID, Message: []byte("wrong campaign owner")},
-		{OperationScopeID: otherOperationID, Method: provider.Seal, ProfileRef: first.profileRef, SessionRef: sessionRef, Namespace: other.namespace, StateID: other.stateID, Message: []byte("foreign profile and session")},
-		{OperationScopeID: operationID, Method: provider.Seal, ProfileRef: first.profileRef, SessionRef: sessionRef, Namespace: other.namespace, StateID: other.stateID, Message: []byte("wrong state routing")},
+		{OperationScopeID: otherOperationID, Method: provider.Seal, ProfileRef: first.profileRef, SessionRef: sessionRef, Namespace: first.namespace, StateID: firstSession, Message: []byte("wrong operation")},
+		{OperationScopeID: otherOperationID, Method: provider.Seal, ProfileRef: other.profileRef, SessionRef: sessionRef, Namespace: other.namespace, StateID: firstSession, Message: []byte("another operation's session row")},
+		{OperationScopeID: operationID, Method: provider.Seal, ProfileRef: first.profileRef, SessionRef: sessionRef, Namespace: first.namespace, StateID: otherSession, Message: []byte("wrong state routing")},
 	} {
 		request.APIVersion, request.RequestID, request.Scheme = provider.APIVersion, uuid.NewString(), "beaconcrypt"
 		token, err := rabbitmq.GenerateRabbitMQAuthContextToken(rabbitmq.RabbitMQAuthContext{OperationID: request.OperationScopeID, ContainerName: name})
@@ -543,24 +561,27 @@ func assertE2ECampaignRejection(t *testing.T, db *sqlx.DB, name string, first, o
 		}
 		var response provider.Response
 		if err = json.Unmarshal(reply, &response); err != nil || response.APIVersion != request.APIVersion || response.RequestID != request.RequestID || response.OperationScopeID != request.OperationScopeID || response.AuthContext != token || response.Success || response.Error == nil || response.Error.Outcome != provider.OutcomeRejected || len(response.Message) != 0 {
-			t.Fatalf("cross-campaign request was not definitively rejected: %+v err=%v", response.Error, err)
+			t.Fatalf("cross-operation request was not definitively rejected: %+v err=%v", response.Error, err)
 		}
 	}
-	assertE2EStateUnchanged(t, db, name, first.namespace, first.stateID, beforeFirst)
-	assertE2EStateUnchanged(t, db, name, other.namespace, other.stateID, beforeOther)
+	assertE2EStateUnchanged(t, db, name, first.namespace, firstSession, beforeFirst)
+	assertE2EStateUnchanged(t, db, name, other.namespace, otherSession, beforeOther)
 }
 
+// A session's commit waits on its own row's database lock; the other
+// operation's session row is untouched meanwhile and advances afterwards.
 func assertE2ECampaignCheckpointIsolation(t *testing.T, ctx context.Context, db *sqlx.DB, process *e2eProcess, client *http.Client, endpoint, name string, first, other e2eProfile, firstAgent, otherAgent *e2eAgent, firstC2, otherC2 string) {
 	t.Helper()
-	firstBefore := loadE2EState(t, db, name, first.namespace, first.stateID)
-	otherBefore := loadE2EState(t, db, name, other.namespace, other.stateID)
+	firstSession, otherSession := e2eSessionStateID(t, db, firstAgent), e2eSessionStateID(t, db, otherAgent)
+	firstBefore := loadE2EState(t, db, name, first.namespace, firstSession)
+	otherBefore := loadE2EState(t, db, name, other.namespace, otherSession)
 	transaction, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = transaction.Rollback() }()
 	var revision int64
-	if err = transaction.Get(&revision, `SELECT s.revision FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1 AND s.namespace=$2 AND s.state_id=$3 FOR UPDATE OF s`, name, first.namespace, first.stateID); err != nil {
+	if err = transaction.Get(&revision, `SELECT s.revision FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1 AND s.namespace=$2 AND s.state_id=$3 FOR UPDATE OF s`, name, first.namespace, firstSession); err != nil {
 		t.Fatal(err)
 	}
 	firstReply := make(chan map[string]interface{}, 1)
@@ -573,22 +594,22 @@ func assertE2ECampaignCheckpointIsolation(t *testing.T, ctx context.Context, db 
 	}()
 	go func() {
 		defer close(firstReply)
-		firstReply <- firstAgent.exchange(t, ctx, client, endpoint, firstC2, map[string]interface{}{"action": "get_tasking", "tasking_size": -1, "get_delegate_tasks": false, "tracking": "campaign A waiting on its checkpoint"})
+		firstReply <- firstAgent.exchange(t, ctx, client, endpoint, firstC2, map[string]interface{}{"action": "get_tasking", "tasking_size": -1, "get_delegate_tasks": false, "tracking": "session A waiting on its row"})
 	}()
-	// PostgreSQL confirms that the real provider has reached a storage mutation
+	// PostgreSQL confirms that the real provider has reached a storage commit
 	// blocked by this transaction, rather than relying on timing assumptions.
 	awaitE2E(t, ctx, process, func() bool {
 		var blocked int
 		return db.Get(&blocked, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%crypto_provider_state%' AND pid<>pg_backend_pid()`) == nil && blocked > 0
-	}, "campaign A checkpoint blocked by its real PostgreSQL row lock")
-	// State ownership remains per campaign, but storage requests use Mythic's
-	// ordinary serial RPC consumer. Do not require another campaign's storage
-	// request to finish while this consumer is blocked by the database row lock.
-	assertE2EStateUnchanged(t, db, name, first.namespace, first.stateID, firstBefore)
-	assertE2EStateUnchanged(t, db, name, other.namespace, other.stateID, otherBefore)
+	}, "session A commit blocked by its real PostgreSQL row lock")
+	// Storage requests use Mythic's ordinary serial RPC consumer. Do not
+	// require another operation's storage request to finish while this
+	// consumer is blocked by the database row lock.
+	assertE2EStateUnchanged(t, db, name, first.namespace, firstSession, firstBefore)
+	assertE2EStateUnchanged(t, db, name, other.namespace, otherSession, otherBefore)
 	select {
 	case <-firstReply:
-		t.Fatal("campaign A completed despite its blocked checkpoint commit")
+		t.Fatal("session A completed despite its blocked commit")
 	default:
 	}
 	if err = transaction.Rollback(); err != nil {
@@ -596,37 +617,35 @@ func assertE2ECampaignCheckpointIsolation(t *testing.T, ctx context.Context, db 
 	}
 	select {
 	case reply := <-firstReply:
-		if reply["tracking"] != "campaign A waiting on its checkpoint" {
-			t.Fatal("campaign A failed to resume after its checkpoint lock was released")
+		if reply["tracking"] != "session A waiting on its row" {
+			t.Fatal("session A failed to resume after its row lock was released")
 		}
 	case <-ctx.Done():
-		t.Fatal("campaign A did not resume after its checkpoint lock was released")
+		t.Fatal("session A did not resume after its row lock was released")
 	}
-	assertE2EStateAdvanced(t, db, name, first.namespace, first.stateID, firstBefore)
-	assertE2EStateUnchanged(t, db, name, other.namespace, other.stateID, otherBefore)
-	firstAfter := loadE2EState(t, db, name, first.namespace, first.stateID)
-	otherReply := otherAgent.exchange(t, ctx, client, endpoint, otherC2, map[string]interface{}{"action": "get_tasking", "tasking_size": -1, "get_delegate_tasks": false, "tracking": "campaign B commits its own checkpoint"})
-	if otherReply["tracking"] != "campaign B commits its own checkpoint" {
-		t.Fatal("independent campaign changed its application reply")
+	assertE2EStateAdvanced(t, db, name, first.namespace, firstSession, firstBefore)
+	assertE2EStateUnchanged(t, db, name, other.namespace, otherSession, otherBefore)
+	firstAfter := loadE2EState(t, db, name, first.namespace, firstSession)
+	otherReply := otherAgent.exchange(t, ctx, client, endpoint, otherC2, map[string]interface{}{"action": "get_tasking", "tasking_size": -1, "get_delegate_tasks": false, "tracking": "operation B commits its own session row"})
+	if otherReply["tracking"] != "operation B commits its own session row" {
+		t.Fatal("independent operation changed its application reply")
 	}
-	assertE2EStateAdvanced(t, db, name, other.namespace, other.stateID, otherBefore)
-	assertE2EStateUnchanged(t, db, name, first.namespace, first.stateID, firstAfter)
-	t.Log("Real campaigns committed separate native checkpoints after the blocked storage request resumed")
+	assertE2EStateAdvanced(t, db, name, other.namespace, otherSession, otherBefore)
+	assertE2EStateUnchanged(t, db, name, first.namespace, firstSession, firstAfter)
+	t.Log("Real operations committed separate session rows after the blocked storage request resumed")
 }
 
-func assertE2EStore(t *testing.T, db *sqlx.DB, name string, epoch int64) {
+// Every open and seal saves its result against its session row in the same
+// commit that advances the row, which registration created at revision 1.
+func assertE2EStore(t *testing.T, db *sqlx.DB, name string, sessions map[*e2eAgent]string) {
 	t.Helper()
-	var states []struct {
-		Epoch    int64 `db:"owner_epoch"`
-		Revision int64 `db:"revision"`
-		Results  int64 `db:"results"`
-	}
-	if err := db.Select(&states, `SELECT s.owner_epoch,s.revision,(SELECT count(*) FROM crypto_provider_result r WHERE r.provider_id=s.provider_id AND r.namespace=s.namespace AND r.state_id=s.state_id) results FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1`, name); err != nil || len(states) == 0 {
-		t.Fatalf("actual campaign state missing: %v", err)
-	}
-	for _, state := range states {
-		if state.Epoch != epoch || state.Revision != state.Results || state.Results < 5 {
-			t.Fatalf("actual PostgreSQL campaign checkpoint/result journal mismatch: epoch=%d revision=%d results=%d", state.Epoch, state.Revision, state.Results)
+	for _, stateID := range sessions {
+		var revision, results int64
+		if err := db.QueryRow(`SELECT s.revision,(SELECT count(*) FROM crypto_provider_result r WHERE r.provider_id=s.provider_id AND r.namespace=s.namespace AND r.state_id=s.state_id) FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1 AND s.state_id=$2`, name, stateID).Scan(&revision, &results); err != nil {
+			t.Fatalf("session row missing: %v", err)
+		}
+		if revision != results+1 || results < 3 {
+			t.Fatalf("session row and its results disagree: revision=%d results=%d", revision, results)
 		}
 	}
 	var authResults int
@@ -662,7 +681,7 @@ func waitE2EMythicReady(t *testing.T, ctx context.Context) {
 	}, "actual Mythic database and crypto RPC consumer startup")
 }
 
-// A campaign owner is created or restored on its first request, so readiness
+// An operation's server is created or opened on its first request, so readiness
 // probes the real worker queue rather than waiting for a global state record.
 func waitE2EProviderReady(t *testing.T, ctx context.Context, address string, process *e2eProcess, name string) {
 	t.Helper()

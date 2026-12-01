@@ -1,5 +1,6 @@
-// Package engine composes Beaconcrypt sessions with Mythic's opaque storage API.
-// It has no cgo or transport dependency so durability can be tested independently.
+// Package engine composes Beaconcrypt row servers with Mythic's storage API.
+// It has no cgo or transport dependency so durability can be tested
+// independently of the native library.
 package engine
 
 import (
@@ -9,55 +10,81 @@ import (
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
 )
 
-// ErrNativePersistence marks a native persistence outcome as unresolved, even
-// when the checkpoint bytes appear unchanged. The owner must be retired.
-var ErrNativePersistence = errors.New("native persistence failure")
+// ErrMissingIdentity reports that a lineage has no server identity row yet.
+// Factory.Open returns it only when it read the identity row as absent.
+var ErrMissingIdentity = errors.New("server identity is absent")
 
-type Registration struct {
-	Data  []byte
-	KeyID uint64
+// ErrInvalidRegistration reports a registration refused before the stateful
+// acceptance step, which therefore consumed nothing.
+var ErrInvalidRegistration = errors.New("invalid registration")
+
+// RowStore is the library's row-storage callback interface: Load returns nil
+// for an absent key, Store buffers, Commit durably applies, Rollback discards.
+type RowStore interface {
+	Begin() error
+	Load(key []byte) ([]byte, error)
+	Store(key, value []byte) error
+	Commit() error
+	Rollback() error
 }
 
-type Update struct {
-	Data  []byte
-	KeyID uint64
-	Seq   uint64
+// Transition is the pending outcome of one native step inside a transaction.
+// HasMessage is false for a rejection. Changed reports a native state change,
+// which can happen without a message.
+type Transition struct {
+	HasMessage bool
+	Data       []byte
+	KeyID      uint64
+	Seq        uint64
+	Changed    bool
 }
 
-type Native interface {
+// Session exists only during a transaction callback and allows at most one
+// native step. A returned error aborts the transaction.
+type Session interface {
+	Decrypt(ciphertext []byte) (Transition, error)
+	Encrypt(keyID uint64, plaintext []byte) (Transition, error)
+	AcceptRegistration(registration []byte) (bool, error)
+	CompleteRegistration(initial []byte) (Transition, error)
+}
+
+// Decision ends the registration acceptance phase: Continue runs completion,
+// otherwise Data is the call's result.
+type Decision struct {
+	Continue bool
+	Data     []byte
+}
+
+// Server is one lineage's row server. Transaction commits the callback's rows
+// and native step together and returns the callback's output only after that
+// commit. RegistrationTransaction commits acceptance and completion separately.
+type Server interface {
 	IdentityPK() ([]byte, error)
 	MLDSAPublicKey() ([]byte, error)
-	Register(registration, initial []byte) (Registration, error)
-	Encrypt(keyID uint64, plaintext []byte) (Update, error)
-	Decrypt(ciphertext []byte) (Update, error)
-	Export() ([]byte, error)
+	Transaction(func(Session) ([]byte, error)) ([]byte, error)
+	RegistrationTransaction(accept func(Session) (Decision, error), complete func(Session, []byte) ([]byte, error)) ([]byte, error)
 	Close()
 }
 
-// Factory implementations used by Campaigns must support concurrent calls.
-// Returned Native handles belong to individual owners and are serialized there.
+// Factory implementations must support concurrent calls for different stores.
 type Factory interface {
-	New(serverKID uint64) (Native, error)
-	Restore(checkpoint []byte) (Native, error)
+	Create(serverKID uint64, store RowStore, lineage [32]byte) (Server, error)
+	Open(store RowStore, lineage [32]byte) (Server, error)
 	SenderKeyID(ciphertext []byte) (uint64, error)
 }
 
+// Store is Mythic's storage RPC as the provider's storage client exposes it.
 type Store interface {
 	Load(context.Context, wire.StateKey) (wire.StoredState, error)
-	Create(context.Context, wire.CreateStateRequest) (wire.StoredState, error)
-	Acquire(context.Context, wire.AcquireStateRequest) (wire.StoredState, error)
-	Commit(context.Context, wire.CommitStateRequest) (wire.CommitResult, error)
+	Commit(context.Context, wire.CommitRequest) (wire.CommitResult, error)
 	LookupResult(context.Context, wire.LookupResultRequest) (wire.OperationResult, error)
 }
 
 type Config struct {
-	Namespace              string
-	StateID                string
-	Initialize             bool
-	ServerKID              uint64
-	MaxProfiles            int
+	// Namespace is the Mythic storage namespace of every row.
+	Namespace string
+	ServerKID uint64
+	// MaxSessions limits sessions per operation; zero means no limit.
 	MaxSessions            int
-	MaxRequests            int
-	MaxMessageBytes        int
 	ResultRetentionSeconds int
 }

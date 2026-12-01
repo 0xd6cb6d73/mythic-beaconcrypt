@@ -55,13 +55,13 @@ declaration. Those choices are serialized as `provider:beaconcrypt:Native` and
 middle component. The choice selects the client backend directly, without a
 separate payload build parameter. The provider retains the legacy `beaconcrypt`
 scheme for existing profiles and callbacks; newly built profiles use `Native`
-or `WASM`. All three names share the server engine, wire protocol and campaign
+or `WASM`. All three names share the server engine, wire protocol and operation
 identity.
 Mythic prepares the profile and supplies `provider_config` to the payload
 builder; server keys are not manual Poseidon build parameters. The first profile
-build in a Mythic campaign creates that campaign's native server identity and
-durable state. Its callbacks share one snapshot; other campaigns use independent
-identities and snapshots. There is no separate `--initialize` step.
+build in a Mythic operation creates that operation's native server identity.
+Each callback's session is a separate storage row; other operations use
+independent identities and rows. There is no separate `--initialize` step.
 
 The pinned MythicContainer SDK does not yet expose `supported_crypto_schemes`.
 A narrow local sync adapter adds that generic field to the full payload
@@ -98,7 +98,7 @@ The builder preserves the provider's configuration bytes and includes the
 `beaconcrypt` build tag; WASM additionally selects `beaconcrypt_wazero` while
 keeping CGO enabled for other agent dependencies. At runtime Poseidon performs
 Beaconcrypt registration, then encrypts its normal Mythic check-in and messages through that session.
-Mythic owns the server-side durable checkpoint. The agent's session lives
+Mythic stores the server-side session rows. The agent's session lives
 in memory under either client backend; restarting it creates a fresh registration.
 
 Run the [isolated acceptance suite](README.md) for payload build, task, retry and

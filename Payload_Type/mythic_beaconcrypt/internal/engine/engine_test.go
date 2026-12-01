@@ -7,1005 +7,586 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
 	"github.com/google/uuid"
 )
 
-// memoryStore models the atomic storage contract rather than engine internals.
-// Faults can lose an acknowledgement either before or after a durable commit.
-type memoryStore struct {
-	mu                                                    sync.Mutex
-	state                                                 *wire.StoredState
-	results                                               map[string]wire.OperationResult
-	failCommit, loseCommitAck, failLookup, loseAcquireAck bool
-	beforeAcquire                                         func()
-}
+const testOperation = 7
 
-func newMemoryStore() *memoryStore {
-	return &memoryStore{results: make(map[string]wire.OperationResult)}
-}
-func cloneState(s wire.StoredState) wire.StoredState {
-	s.StateBlob = bytes.Clone(s.StateBlob)
-	s.ProviderJSON = bytes.Clone(s.ProviderJSON)
-	return s
-}
-func cloneResult(r wire.OperationResult) wire.OperationResult {
-	r.Result = bytes.Clone(r.Result)
-	return r
-}
-func (s *memoryStore) Load(_ context.Context, key wire.StateKey) (wire.StoredState, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state == nil || s.state.StateKey != key {
-		return wire.StoredState{}, wire.ErrNotFound
-	}
-	return cloneState(*s.state), nil
-}
-func (s *memoryStore) Create(_ context.Context, r wire.CreateStateRequest) (wire.StoredState, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state != nil {
-		return wire.StoredState{}, wire.ErrAlreadyExists
-	}
-	v := wire.StoredState{StateKey: r.StateKey, StateBlob: bytes.Clone(r.StateBlob), ProviderJSON: bytes.Clone(r.ProviderJSON), Revision: 1}
-	s.state = &v
-	return cloneState(v), nil
-}
-func (s *memoryStore) Acquire(_ context.Context, r wire.AcquireStateRequest) (wire.StoredState, error) {
-	if s.beforeAcquire != nil {
-		f := s.beforeAcquire
-		s.beforeAcquire = nil
-		f()
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state == nil {
-		return wire.StoredState{}, wire.ErrNotFound
-	}
-	if r.ExpectedOwnerEpoch != s.state.OwnerEpoch {
-		return wire.StoredState{}, wire.ErrStaleWriter
-	}
-	s.state.OwnerEpoch++
-	if s.loseAcquireAck {
-		s.loseAcquireAck = false
-		return wire.StoredState{}, errors.New("lost acquire acknowledgement")
-	}
-	return cloneState(*s.state), nil
-}
-func (s *memoryStore) Commit(_ context.Context, r wire.CommitStateRequest) (wire.CommitResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if old, ok := s.results[r.RequestID]; ok {
-		if old.InputDigest != r.InputDigest {
-			return wire.CommitResult{}, wire.ErrRequestConflict
-		}
-		return wire.CommitResult{Revision: old.Revision, Result: bytes.Clone(old.Result), Cached: true}, nil
-	}
-	if s.state == nil {
-		return wire.CommitResult{}, wire.ErrNotFound
-	}
-	if r.OwnerEpoch != s.state.OwnerEpoch || r.ExpectedRevision != s.state.Revision {
-		return wire.CommitResult{}, wire.ErrStaleWriter
-	}
-	if s.failCommit {
-		s.failCommit = false
-		return wire.CommitResult{}, errors.New("commit not delivered")
-	}
-	s.state.Revision++
-	s.state.StateBlob = bytes.Clone(r.StateBlob)
-	s.state.ProviderJSON = bytes.Clone(r.ProviderJSON)
-	result := wire.OperationResult{StateKey: r.StateKey, RequestID: r.RequestID, InputDigest: r.InputDigest, Result: bytes.Clone(r.Result), Revision: s.state.Revision}
-	s.results[r.RequestID] = result
-	if s.loseCommitAck {
-		s.loseCommitAck = false
-		return wire.CommitResult{}, errors.New("lost commit acknowledgement")
-	}
-	return wire.CommitResult{Revision: result.Revision, Result: bytes.Clone(result.Result)}, nil
-}
-func (s *memoryStore) LookupResult(_ context.Context, r wire.LookupResultRequest) (wire.OperationResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.failLookup {
-		return wire.OperationResult{}, errors.New("lookup unavailable")
-	}
-	v, ok := s.results[r.RequestID]
-	if !ok {
-		return wire.OperationResult{}, wire.ErrNotFound
-	}
-	if v.InputDigest != r.InputDigest {
-		return wire.OperationResult{}, wire.ErrRequestConflict
-	}
-	return cloneResult(v), nil
-}
-
-type fakeState struct {
-	PublicKey, MLDSAPublicKey    []byte
-	Generation, Counter, NextKID uint64
-}
-type fakeFactory struct {
-	newCalls, restoreCalls, registerCalls, encryptCalls, decryptCalls, closeCalls           int
-	initial                                                                                 []byte
-	failSend, failReceive, failRegistration, advanceFailure, badAuthenticatedID, failExport bool
-	failPersistence                                                                         bool
-}
-
-func (f *fakeFactory) nativeError(message string) error {
-	if f.failPersistence {
-		return fmt.Errorf("%w: %s", ErrNativePersistence, message)
-	}
-	return errors.New(message)
-}
-
-type fakeNative struct {
-	f      *fakeFactory
-	state  fakeState
-	closed bool
-}
-
-func (f *fakeFactory) New(_ uint64) (Native, error) {
-	f.newCalls++
-	return &fakeNative{f: f, state: fakeState{PublicKey: []byte("stable-test-public-key"), MLDSAPublicKey: []byte("stable-test-mldsa-key"), NextKID: 10}}, nil
-}
-func (f *fakeFactory) Restore(b []byte) (Native, error) {
-	f.restoreCalls++
-	var state fakeState
-	if err := json.Unmarshal(b, &state); err != nil {
-		return nil, err
-	}
-	state.Generation++
-	return &fakeNative{f: f, state: state}, nil
-}
-func (f *fakeFactory) SenderKeyID(b []byte) (uint64, error) {
-	head, _, ok := strings.Cut(string(b), "|")
-	if !ok {
-		return 0, errors.New("malformed packet")
-	}
-	return strconv.ParseUint(head, 10, 64)
-}
-func (n *fakeNative) IdentityPK() ([]byte, error) { return bytes.Clone(n.state.PublicKey), nil }
-func (n *fakeNative) MLDSAPublicKey() ([]byte, error) {
-	return bytes.Clone(n.state.MLDSAPublicKey), nil
-}
-func (n *fakeNative) Register(_, initial []byte) (Registration, error) {
-	n.f.registerCalls++
-	n.f.initial = bytes.Clone(initial)
-	if n.f.failRegistration {
-		if n.f.advanceFailure {
-			n.state.Counter++
-		}
-		return Registration{}, n.f.nativeError("registration failed")
-	}
-	n.state.Counter++
-	n.state.NextKID++
-	return Registration{Data: []byte("native-registration-reply"), KeyID: n.state.NextKID}, nil
-}
-func (n *fakeNative) Encrypt(key uint64, plaintext []byte) (Update, error) {
-	if n.closed {
-		panic("closed native reused")
-	}
-	n.f.encryptCalls++
-	if n.f.failSend {
-		if n.f.advanceFailure {
-			n.state.Counter++
-		}
-		return Update{}, n.f.nativeError("native send failed")
-	}
-	n.state.Counter++
-	actual := key
-	if n.f.badAuthenticatedID {
-		actual++
-	}
-	return Update{Data: []byte(fmt.Sprintf("send:%d:%d:%s", key, n.state.Counter, plaintext)), KeyID: actual, Seq: n.state.Counter}, nil
-}
-func (n *fakeNative) Decrypt(packet []byte) (Update, error) {
-	if n.closed {
-		panic("closed native reused")
-	}
-	n.f.decryptCalls++
-	if n.f.failReceive {
-		if n.f.advanceFailure {
-			n.state.Counter++
-		}
-		return Update{}, n.f.nativeError("native receive failed")
-	}
-	key, err := n.f.SenderKeyID(packet)
-	if err != nil {
-		return Update{}, err
-	}
-	_, message, _ := strings.Cut(string(packet), "|")
-	n.state.Counter++
-	if n.f.badAuthenticatedID {
-		key++
-	}
-	return Update{Data: []byte(message), KeyID: key, Seq: n.state.Counter}, nil
-}
-func (n *fakeNative) Export() ([]byte, error) {
-	if n.f.failExport {
-		return nil, errors.New("export failed")
-	}
-	return json.Marshal(n.state)
-}
-func (n *fakeNative) Close() {
-	if !n.closed {
-		n.f.closeCalls++
-		n.closed = true
-	}
-}
-
-func testEngine(t *testing.T, config Config) (*Engine, *fakeFactory, *memoryStore) {
+func testEngine(t *testing.T, config Config, store *mythicstore.Store, factory *fakeFactory) *Engine {
 	t.Helper()
-	factory, store := &fakeFactory{}, newMemoryStore()
-	config.Initialize = true
 	e, err := New(config, factory, store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.Activate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(e.Close)
-	return e, factory, store
+	return e
 }
-func testRequest(method string) wire.Request {
-	return wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 7, Method: method, AuthContext: "ephemeral-auth"}
+
+func testRequest(method string, operation int) wire.Request {
+	return wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: operation, Method: method, Scheme: Scheme, AuthContext: "auth-context"}
 }
-func mustHandle(t *testing.T, e *Engine, r wire.Request) wire.Response {
+
+func mustHandle(t *testing.T, e *Engine, request wire.Request) wire.Response {
 	t.Helper()
-	v := e.Handle(context.Background(), r)
-	if !v.Success {
-		t.Fatalf("%s failed: %+v", r.Method, v.Error)
+	response := e.Handle(context.Background(), request)
+	if err := response.Validate(request); err != nil || !response.Success {
+		t.Fatalf("%s failed: %+v (%v)", request.Method, response.Error, err)
 	}
-	if err := v.Validate(r); err != nil {
-		t.Fatal(err)
-	}
-	return v
+	return response
 }
-func prepare(t *testing.T, e *Engine) wire.Response {
+
+func requireFailure(t *testing.T, response wire.Response, code, outcome string) {
 	t.Helper()
-	r := testRequest(wire.PrepareProfile)
-	r.Scheme = Scheme
-	return mustHandle(t, e, r)
-}
-func beginRequest(p wire.Response) wire.Request {
-	r := testRequest(wire.BeginSession)
-	r.ProfileRef = p.ProfileRef
-	r.PayloadUUID = uuid.NewString()
-	r.NextUUID = uuid.NewString()
-	r.Namespace = p.Namespace
-	r.StateID = p.StateID
-	r.Message = []byte(`{"action":"staging","session_id":"client-handshake","data":"` + base64.StdEncoding.EncodeToString([]byte("registration")) + `"}`)
-	return r
-}
-func beginSession(t *testing.T, e *Engine, p wire.Response) wire.Response {
-	t.Helper()
-	return mustHandle(t, e, beginRequest(p))
-}
-func sessionRequest(method string, p, s wire.Response, message []byte) wire.Request {
-	r := testRequest(method)
-	r.ProfileRef = p.ProfileRef
-	r.SessionRef = s.SessionRef
-	r.Namespace = s.Namespace
-	r.StateID = s.StateID
-	r.Message = message
-	return r
-}
-func requireFailure(t *testing.T, r wire.Response, code, outcome string) {
-	t.Helper()
-	if r.Success || r.Error == nil || r.Error.Code != code || r.Error.Outcome != outcome {
-		t.Fatalf("wanted %s/%s, got %+v", code, outcome, r)
+	if response.Success || response.Error == nil || response.Error.Code != code || response.Error.Outcome != outcome || len(response.Message) != 0 {
+		t.Fatalf("response=%+v error=%+v, want %s/%s", response, response.Error, code, outcome)
 	}
 }
 
-func TestProfileStagingAndScopedIdempotentResult(t *testing.T) {
-	e, f, store := testEngine(t, Config{})
-	p := prepare(t, e)
+func prepare(t *testing.T, e *Engine, operation int) wire.Response {
+	t.Helper()
+	return mustHandle(t, e, testRequest(wire.PrepareProfile, operation))
+}
+
+func beginRequest(profile wire.Response, beacon *fakeBeacon) wire.Request {
+	request := testRequest(wire.BeginSession, profile.OperationScopeID)
+	request.ProfileRef, request.Namespace, request.StateID = profile.ProfileRef, profile.Namespace, profile.StateID
+	request.PayloadUUID, request.NextUUID = uuid.NewString(), uuid.NewString()
+	request.Message, _ = json.Marshal(map[string]string{"action": "staging", "session_id": "session-" + request.RequestID, "data": base64.StdEncoding.EncodeToString(beacon.registration)})
+	return request
+}
+
+// begin registers a new fake beacon and returns it with its session binding.
+func begin(t *testing.T, e *Engine, profile wire.Response) (*fakeBeacon, wire.Response) {
+	t.Helper()
+	beacon := newFakeBeacon()
+	request := beginRequest(profile, beacon)
+	session := mustHandle(t, e, request)
+	var outer struct {
+		UUID string `json:"uuid"`
+		Data []byte `json:"data"`
+	}
+	if err := json.Unmarshal(session.Message, &outer); err != nil || outer.UUID != request.NextUUID {
+		t.Fatalf("staging reply: %v", err)
+	}
+	initial, ok := parseFakeFrame(outer.Data, "FI")
+	if !ok || !strings.Contains(string(initial.payload), request.NextUUID) {
+		t.Fatal("registration reply does not carry the next route")
+	}
+	beacon.keyID = initial.keyID
+	if session.SessionRef != sessionRef(initial.keyID) || !validRowStateID(session.StateID) || session.StateID == profile.StateID {
+		t.Fatalf("session binding: %+v", session)
+	}
+	return beacon, session
+}
+
+func sessionRequest(method string, session wire.Response, message []byte) wire.Request {
+	request := testRequest(method, session.OperationScopeID)
+	request.ProfileRef, request.SessionRef, request.Namespace, request.StateID, request.Message = session.ProfileRef, session.SessionRef, session.Namespace, session.StateID, message
+	return request
+}
+
+func openPayload(t *testing.T, sealed []byte) string {
+	t.Helper()
+	frame, ok := parseFakeFrame(sealed, "FS")
+	if !ok {
+		t.Fatal("sealed message is not a valid frame")
+	}
+	return string(frame.payload)
+}
+
+func TestLifecycleAndExactResultReplay(t *testing.T) {
+	store, factory := mythicstore.New(), &fakeFactory{}
+	e := testEngine(t, Config{ServerKID: 41}, store, factory)
+	profile := prepare(t, e, testOperation)
 	var material struct {
 		Version   int    `json:"version"`
 		ServerKID string `json:"server_kid"`
-		PublicKey []byte `json:"server_public_key"`
-		MLDSAKey  []byte `json:"server_mldsa_public_key"`
+		PK        []byte `json:"server_public_key"`
+		MLDSA     []byte `json:"server_mldsa_public_key"`
 	}
-	if err := json.Unmarshal(p.AgentConfig, &material); err != nil || material.Version != 2 || material.ServerKID != "0" || !bytes.Equal(material.PublicKey, []byte("stable-test-public-key")) || !bytes.Equal(material.MLDSAKey, []byte("stable-test-mldsa-key")) {
-		t.Fatalf("invalid build material %s %v", p.AgentConfig, err)
+	if err := json.Unmarshal(profile.AgentConfig, &material); err != nil || material.Version != 2 || material.ServerKID != "41" || len(material.PK) == 0 || len(material.MLDSA) == 0 {
+		t.Fatalf("profile material: %s %v", profile.AgentConfig, err)
 	}
-	if p.EncKey == nil || p.DecKey == nil || !bytes.Equal(*p.EncKey, p.AgentConfig) || !bytes.Equal(*p.DecKey, p.AgentConfig) {
-		t.Fatal("compatibility material differs")
+	if again := prepare(t, e, testOperation); !bytes.Equal(again.AgentConfig, profile.AgentConfig) || again.ProfileRef != profile.ProfileRef || factory.created != 1 {
+		t.Fatal("a second profile created a second identity")
 	}
-	begin := beginRequest(p)
-	s := mustHandle(t, e, begin)
-	var initial, outer map[string]any
-	_ = json.Unmarshal(f.initial, &initial)
-	_ = json.Unmarshal(s.Message, &outer)
-	if initial["uuid"] != begin.NextUUID || initial["status"] != "success" || initial["session_id"] != "client-handshake" || outer["uuid"] != begin.NextUUID || outer["session_id"] != "client-handshake" {
-		t.Fatalf("staging claims not preserved: %+v %+v", initial, outer)
+	beacon, session := begin(t, e, profile)
+	if beacon.keyID != 42 {
+		t.Fatalf("first session key ID is %d, want the server key ID plus one", beacon.keyID)
 	}
-	send := sessionRequest(wire.Seal, p, s, []byte("hello"))
-	first := mustHandle(t, e, send)
-	send.AuthContext = "fresh-auth"
-	again := mustHandle(t, e, send)
-	if !bytes.Equal(first.Message, again.Message) || again.AuthContext != "fresh-auth" || f.encryptCalls != 1 {
-		t.Fatal("retry advanced native state or reused auth")
-	}
-	stored := store.results[send.RequestID]
-	if bytes.Contains(stored.Result, []byte("auth_context")) {
-		t.Fatal("transient authorization persisted")
-	}
-	conflict := send
-	conflict.Message = []byte("changed")
-	requireFailure(t, e.Handle(context.Background(), conflict), "request_conflict", "rejected")
-	lookup := testRequest(wire.GetOperation)
-	lookup.LookupRequestID = send.RequestID
-	lookup.AuthContext = "lookup-auth"
-	result := mustHandle(t, e, lookup)
-	if !bytes.Equal(result.Message, first.Message) || result.RequestID != lookup.RequestID || result.AuthContext != lookup.AuthContext {
-		t.Fatal("lookup failed to correlate recovered result")
-	}
-	lookup.RequestID = uuid.NewString()
-	lookup.OperationScopeID++
-	requireFailure(t, e.Handle(context.Background(), lookup), "unavailable_session", "rejected")
-	cross := send
-	cross.OperationScopeID++
-	requireFailure(t, e.Handle(context.Background(), cross), "request_conflict", "rejected")
-}
 
-func TestWrongSessionPrecheckAndRejectedJunkDoNotConsumeAdmission(t *testing.T) {
-	e, f, _ := testEngine(t, Config{MaxRequests: 8})
-	p := prepare(t, e)
-	s1 := beginSession(t, e, p)
-	s2 := beginSession(t, e, p)
-	for i := 0; i < 30; i++ {
-		r := beginRequest(p)
-		r.Message = []byte(`{"action":"wrong"}`)
-		requireFailure(t, e.Handle(context.Background(), r), "invalid_input", "rejected")
-		r = sessionRequest(wire.Open, p, s1, []byte("12|packet"))
-		requireFailure(t, e.Handle(context.Background(), r), "route_mismatch", "rejected")
+	open := sessionRequest(wire.Open, session, beacon.frame([]byte{0, 255, 128, '\n'}))
+	opened := mustHandle(t, e, open)
+	if !bytes.Equal(opened.Message, []byte{0, 255, 128, '\n'}) {
+		t.Fatal("open lost plaintext")
 	}
-	if f.decryptCalls != 0 || len(e.data.Requests) != 3 {
-		t.Fatalf("junk used native or capacity: calls=%d requests=%d", f.decryptCalls, len(e.data.Requests))
+	seal := sessionRequest(wire.Seal, session, []byte("tasking"))
+	sealed := mustHandle(t, e, seal)
+	if openPayload(t, sealed.Message) != "tasking" {
+		t.Fatal("seal lost plaintext")
 	}
-	right := sessionRequest(wire.Open, p, s2, []byte("12|packet"))
-	r := mustHandle(t, e, right)
-	if string(r.Message) != "packet" || f.decryptCalls != 1 {
-		t.Fatal("properly routed packet could not be opened")
+	for _, retained := range []struct {
+		request  wire.Request
+		response wire.Response
+	}{{open, opened}, {seal, sealed}} {
+		retry := retained.request
+		retry.AuthContext = "renewed"
+		replay := mustHandle(t, e, retry)
+		retained.response.AuthContext = "renewed"
+		if !reflect.DeepEqual(replay, retained.response) {
+			t.Fatalf("%s retry changed its result", retry.Method)
+		}
+		changed := retained.request
+		changed.Message = append(bytes.Clone(changed.Message), 'x')
+		requireFailure(t, e.Handle(context.Background(), changed), "request_conflict", wire.OutcomeRejected)
 	}
 }
 
-func TestLostCommitAcknowledgementRecoversImmutableResult(t *testing.T) {
-	e, f, store := testEngine(t, Config{})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	send := sessionRequest(wire.Seal, p, s, []byte("hello"))
-	store.loseCommitAck = true
-	first := mustHandle(t, e, send)
-	if e.native != nil {
-		t.Fatal("ambiguous handle was retained")
-	}
-	again := mustHandle(t, e, send)
-	if !bytes.Equal(first.Message, again.Message) || f.encryptCalls != 1 {
-		t.Fatal("lost commit reply caused a second send")
-	}
-	if e.native == nil || f.restoreCalls < 2 {
-		t.Fatal("owner was not restored after ambiguous commit")
-	}
-	mustHandle(t, e, sessionRequest(wire.Seal, p, s, []byte("next")))
-	if e.data.Sessions[s.SessionRef].UnresolvedRequestID != "" || f.encryptCalls != 2 {
-		t.Fatal("lost successful commit acknowledgement fenced the session")
+func TestRegistrationRetryReturnsSavedResult(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	beacon := newFakeBeacon()
+	request := beginRequest(profile, beacon)
+	first := mustHandle(t, e, request)
+	rows := len(store.Rows("beaconcrypt"))
+	request.AuthContext = "renewed"
+	replay := mustHandle(t, e, request)
+	first.AuthContext = "renewed"
+	if !reflect.DeepEqual(first, replay) || len(store.Rows("beaconcrypt")) != rows {
+		t.Fatal("registration retry did not return its saved result")
 	}
 }
 
-func TestUncommittedNativeOutputIsDiscardedAndRetryRestores(t *testing.T) {
-	e, f, store := testEngine(t, Config{})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	send := sessionRequest(wire.Seal, p, s, []byte("hello"))
-	store.failCommit = true
-	failed := e.Handle(context.Background(), send)
-	requireFailure(t, failed, "storage_unavailable", "unresolved")
-	if len(failed.Message) != 0 || e.native != nil {
-		t.Fatal("uncommitted output or dirty owner escaped")
+// Each open and seal costs one get_result, one load and one commit, and reads
+// and writes only its own session row, however many sessions exist.
+func TestStorageCostPerMessageIsConstant(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	beacon, session := begin(t, e, profile)
+	measure := func() mythicstore.Stats {
+		store.ResetStats()
+		mustHandle(t, e, sessionRequest(wire.Open, session, beacon.frame([]byte("in"))))
+		mustHandle(t, e, sessionRequest(wire.Seal, session, []byte("out")))
+		return store.Stats()
 	}
-	recovered := mustHandle(t, e, send)
-	if f.encryptCalls != 2 || !strings.Contains(string(recovered.Message), ":2:hello") {
-		t.Fatalf("retry did not restore last committed state: %s calls=%d", recovered.Message, f.encryptCalls)
+	few := measure()
+	for range 50 {
+		begin(t, e, profile)
+	}
+	many := measure()
+	if few.Lookups != 2 || few.Loads != 2 || few.Commits != 2 {
+		t.Fatalf("storage calls for one open and one seal: %+v", few)
+	}
+	if many.Loads != few.Loads || many.Commits != few.Commits || many.Lookups != few.Lookups || many.StateBytesRead != few.StateBytesRead || many.StateBytesWritten != few.StateBytesWritten {
+		t.Fatalf("per-message storage grew with sessions: 1 session %+v, 51 sessions %+v", few, many)
 	}
 }
 
-func TestRevocationSurvivesRestartAndBlocksCachedPlaintext(t *testing.T) {
-	e, f, store := testEngine(t, Config{})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	open := sessionRequest(wire.Open, p, s, []byte("11|secret"))
+func TestLostCommitAcknowledgementIsReconciledThroughGetResult(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	_, session := begin(t, e, profile)
+	seal := sessionRequest(wire.Seal, session, []byte("first"))
+	store.LoseNextCommitAcknowledgement()
+	store.ResetStats()
+	sealed := mustHandle(t, e, seal)
+	if stats := store.Stats(); stats.Commits != 1 || stats.Lookups != 2 {
+		t.Fatalf("lost acknowledgement was not reconciled by get_result: %+v", stats)
+	}
+	if replay := mustHandle(t, e, seal); !bytes.Equal(replay.Message, sealed.Message) {
+		t.Fatal("retry after a lost acknowledgement changed the result")
+	}
+	next := mustHandle(t, e, sessionRequest(wire.Seal, session, []byte("second")))
+	if frame, _ := parseFakeFrame(next.Message, "FS"); frame.seq != 3 {
+		t.Fatalf("session after reconciliation: sequence %d, want 3", frame.seq)
+	}
+
+	// A registration whose completion acknowledgement is lost is reconciled
+	// the same way, against the identity row.
+	store.BeforeCommit = func(request wire.CommitRequest) {
+		if request.Result != nil {
+			store.BeforeCommit = nil
+			store.LoseNextCommitAcknowledgement()
+		}
+	}
+	beacon, registered := begin(t, e, profile)
+	mustHandle(t, e, sessionRequest(wire.Open, registered, beacon.frame([]byte("after reconciliation"))))
+}
+
+func TestFailedCommitAppliesNothingAndIsRetriedOrLeftUnresolved(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	_, session := begin(t, e, profile)
+
+	// A commit that finds the row changed by another writer starts again.
+	store.FailNextCommit(&wire.PreconditionError{StateID: session.StateID})
+	store.ResetStats()
+	sealed := mustHandle(t, e, sessionRequest(wire.Seal, session, []byte("retried")))
+	if frame, _ := parseFakeFrame(sealed.Message, "FS"); frame.seq != 2 || store.Stats().Commits != 2 {
+		t.Fatalf("precondition retry: sequence %d, stats %+v", frame.seq, store.Stats())
+	}
+
+	// An uncertain failure that did not apply leaves the request unresolved;
+	// Mythic's retry of the same request then runs it once.
+	before := store.Rows("beaconcrypt")[session.StateID]
+	store.FailNextCommit(errors.New("connection reset"))
+	seal := sessionRequest(wire.Seal, session, []byte("uncertain"))
+	requireFailure(t, e.Handle(context.Background(), seal), "storage_unavailable", wire.OutcomeUnresolved)
+	if after := store.Rows("beaconcrypt")[session.StateID]; after.Revision != before.Revision {
+		t.Fatal("failed commit changed the session row")
+	}
+	retried := mustHandle(t, e, seal)
+	if frame, _ := parseFakeFrame(retried.Message, "FS"); frame.seq != 3 {
+		t.Fatalf("retry after an unapplied commit used sequence %d, want 3", frame.seq)
+	}
+
+	// Writers that keep changing the row exhaust the attempts.
+	store.BeforeCommit = func(wire.CommitRequest) { store.FailNextCommit(&wire.PreconditionError{StateID: session.StateID}) }
+	requireFailure(t, e.Handle(context.Background(), sessionRequest(wire.Seal, session, []byte("contended"))), "storage_conflict", wire.OutcomeUnresolved)
+	store.BeforeCommit = nil
+}
+
+func TestReplaysAreRejectedAfterTheirResultsAreDeleted(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	beacon := newFakeBeacon()
+	register := beginRequest(profile, beacon)
+	session := mustHandle(t, e, register)
+	var outer struct {
+		Data []byte `json:"data"`
+	}
+	_ = json.Unmarshal(session.Message, &outer)
+	initial, _ := parseFakeFrame(outer.Data, "FI")
+	beacon.keyID = initial.keyID
+	open := sessionRequest(wire.Open, session, beacon.frame([]byte("once")))
 	mustHandle(t, e, open)
-	revoke := sessionRequest(wire.RevokeSession, p, s, nil)
-	mustHandle(t, e, revoke)
-	requireFailure(t, e.Handle(context.Background(), open), "unavailable_session", "rejected")
-	lookup := testRequest(wire.GetOperation)
-	lookup.LookupRequestID = open.RequestID
-	requireFailure(t, e.Handle(context.Background(), lookup), "unavailable_session", "rejected")
-	e.Close()
-	restored, err := New(Config{}, f, store)
-	if err != nil {
-		t.Fatal(err)
+
+	store.DeleteResults()
+	store.ResetStats()
+	for _, sameID := range []bool{true, false} {
+		replay := open
+		registration := register
+		if !sameID {
+			replay.RequestID, registration.RequestID = uuid.NewString(), uuid.NewString()
+		}
+		requireFailure(t, e.Handle(context.Background(), replay), "authentication_failed", wire.OutcomeRejected)
+		requireFailure(t, e.Handle(context.Background(), registration), "registration_refused", wire.OutcomeRejected)
 	}
-	defer restored.Close()
-	if err = restored.Activate(context.Background()); err != nil {
-		t.Fatal(err)
+	if stats := store.Stats(); stats.Commits != 0 {
+		t.Fatalf("rejected replays committed: %+v", stats)
 	}
-	requireFailure(t, restored.Handle(context.Background(), open), "unavailable_session", "rejected")
-	mustHandle(t, restored, revoke)
+	mustHandle(t, e, sessionRequest(wire.Open, session, beacon.frame([]byte("session continues"))))
 }
 
-func TestNativeFailureOutcomesAndRetirement(t *testing.T) {
-	for _, advance := range []bool{false, true} {
-		t.Run(strconv.FormatBool(advance), func(t *testing.T) {
-			e, f, store := testEngine(t, Config{})
-			p := prepare(t, e)
-			s := beginSession(t, e, p)
-			r := sessionRequest(wire.Open, p, s, []byte("11|packet"))
-			f.failReceive = true
-			f.advanceFailure = advance
-			failed := e.Handle(context.Background(), r)
-			outcome := "rejected"
-			if advance {
-				outcome = "unresolved"
-			}
-			requireFailure(t, failed, "native_failure", outcome)
-			if e.native != nil {
-				t.Fatal("failed native handle retained")
-			}
-			_, journaled := store.results[r.RequestID]
-			if journaled != advance {
-				t.Fatalf("rejected junk journaled or advanced effect lost: %v", journaled)
-			}
-			f.failReceive = false
-			f.advanceFailure = false
-			if advance {
-				again := e.Handle(context.Background(), r)
-				requireFailure(t, again, "native_failure", "unresolved")
-				if f.decryptCalls != 1 {
-					t.Fatal("advanced failed receive executed again")
+func TestInterruptedRegistrationIsRejectedOnRetry(t *testing.T) {
+	for _, interruption := range []string{"completion commit fails", "native completion fails"} {
+		t.Run(interruption, func(t *testing.T) {
+			store, factory := mythicstore.New(), &fakeFactory{}
+			e := testEngine(t, Config{}, store, factory)
+			profile := prepare(t, e, testOperation)
+			request := beginRequest(profile, newFakeBeacon())
+			if interruption == "native completion fails" {
+				// Acceptance's own native step must succeed first.
+				store.BeforeCommit = func(wire.CommitRequest) {
+					store.BeforeCommit = nil
+					factory.failNext(errors.New("native failure"))
 				}
-			}
-			next := sessionRequest(wire.Open, p, s, []byte("11|next"))
-			if advance {
-				requireFailure(t, e.Handle(context.Background(), next), "session_unresolved", "unresolved")
+				requireFailure(t, e.Handle(context.Background(), request), "registration_failed", wire.OutcomeRejected)
 			} else {
-				mustHandle(t, e, next)
+				store.BeforeCommit = func(commit wire.CommitRequest) {
+					if commit.Result != nil {
+						store.BeforeCommit = nil
+						store.FailNextCommit(errors.New("connection reset"))
+					}
+				}
+				requireFailure(t, e.Handle(context.Background(), request), "storage_unavailable", wire.OutcomeUnresolved)
+			}
+			rows := len(store.Rows("beaconcrypt"))
+			requireFailure(t, e.Handle(context.Background(), request), "registration_refused", wire.OutcomeRejected)
+			if got := len(store.Rows("beaconcrypt")); got != rows {
+				t.Fatalf("refused retry wrote rows: %d -> %d", rows, got)
 			}
 		})
 	}
 }
 
-// An unresolved native outcome belongs to the provider's session metadata. It
-// survives a worker restart without relying on a Mythic binding-side marker.
-func TestNativeFailureFencesOnlyItsSessionAcrossRestart(t *testing.T) {
-	for _, method := range []string{wire.Open, wire.Seal} {
-		for _, persistence := range []bool{false, true} {
-			t.Run(method+"/persistence="+strconv.FormatBool(persistence), func(t *testing.T) {
-				e, f, store := testEngine(t, Config{})
-				p := prepare(t, e)
-				s := beginSession(t, e, p)
-				unaffected := beginSession(t, e, p)
-				r := sessionRequest(method, p, s, []byte("11|packet"))
-				f.failReceive, f.failSend = method == wire.Open, method == wire.Seal
-				// Typed persistence failure is unresolved even with unchanged bytes;
-				// an ordinary native failure is unresolved when it advances state.
-				f.failPersistence, f.advanceFailure = persistence, !persistence
-				failed := e.Handle(context.Background(), r)
-				code := "native_failure"
-				if persistence {
-					code = "native_persistence_failure"
-				}
-				requireFailure(t, failed, code, "unresolved")
-				var stored ownerData
-				if err := json.Unmarshal(store.state.ProviderJSON, &stored); err != nil {
-					t.Fatal(err)
-				}
-				if stored.Sessions[s.SessionRef].UnresolvedRequestID != r.RequestID || stored.Sessions[unaffected.SessionRef].UnresolvedRequestID != "" {
-					t.Fatal("native failure was not committed exclusively on its session")
-				}
-				if e.native != nil {
-					t.Fatal("ambiguous native handle was retained")
-				}
-				e.Close()
-				f.failReceive, f.failSend, f.failPersistence, f.advanceFailure = false, false, false, false
-				restored, err := New(Config{}, f, store)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer restored.Close()
-				if err = restored.Activate(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-				before := f.decryptCalls + f.encryptCalls
-				for _, freshMethod := range []string{wire.Open, wire.Seal} {
-					fresh := sessionRequest(freshMethod, p, s, []byte("11|fresh"))
-					requireFailure(t, restored.Handle(context.Background(), fresh), "session_unresolved", "unresolved")
-				}
-				r.AuthContext = "renewed-auth"
-				replayed := restored.Handle(context.Background(), r)
-				requireFailure(t, replayed, code, "unresolved")
-				if replayed.AuthContext != r.AuthContext {
-					t.Fatal("failure replay retained its old authorization context")
-				}
-				lookup := testRequest(wire.GetOperation)
-				lookup.LookupRequestID = r.RequestID
-				requireFailure(t, restored.Handle(context.Background(), lookup), code, "unresolved")
-				if f.decryptCalls+f.encryptCalls != before {
-					t.Fatal("blocked work or exact failure replay reached native code")
-				}
-				mustHandle(t, restored, sessionRequest(wire.Open, p, unaffected, []byte("12|unaffected")))
-				mustHandle(t, restored, sessionRequest(wire.Seal, p, unaffected, []byte("unaffected")))
-				mustHandle(t, restored, sessionRequest(wire.RevokeSession, p, s, nil))
-				replacement := beginSession(t, restored, p)
-				mustHandle(t, restored, sessionRequest(wire.Seal, p, replacement, []byte("reestablished")))
-			})
+func TestOperationsDoNotSeeEachOthersRows(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profileA, profileB := prepare(t, e, 1), prepare(t, e, 2)
+	if profileA.StateID == profileB.StateID || bytes.Equal(profileA.AgentConfig, profileB.AgentConfig) {
+		t.Fatal("operations share an identity")
+	}
+	beaconA, sessionA := begin(t, e, profileA)
+	_, sessionB := begin(t, e, profileB)
+	if sessionA.SessionRef != sessionB.SessionRef || sessionA.StateID == sessionB.StateID {
+		t.Fatalf("expected equal key IDs in separate lineages: %s/%s %s/%s", sessionA.SessionRef, sessionA.StateID, sessionB.SessionRef, sessionB.StateID)
+	}
+	before := store.Rows("beaconcrypt")[sessionA.StateID]
+	// Operation 2 naming operation 1's session row reads its own peer row
+	// instead, and refuses.
+	foreign := sessionRequest(wire.Seal, sessionA, []byte("cross-operation"))
+	foreign.OperationScopeID, foreign.ProfileRef = 2, profileB.ProfileRef
+	requireFailure(t, e.Handle(context.Background(), foreign), "unavailable_session", wire.OutcomeRejected)
+	frame := beaconA.frame([]byte("cross-operation"))
+	foreignOpen := sessionRequest(wire.Open, sessionA, frame)
+	foreignOpen.OperationScopeID, foreignOpen.ProfileRef = 2, profileB.ProfileRef
+	requireFailure(t, e.Handle(context.Background(), foreignOpen), "unavailable_session", wire.OutcomeRejected)
+	if after := store.Rows("beaconcrypt")[sessionA.StateID]; after.Revision != before.Revision {
+		t.Fatal("another operation changed this session")
+	}
+	// A saved result of operation 1 is not served to operation 2.
+	open := sessionRequest(wire.Open, sessionA, frame)
+	mustHandle(t, e, open)
+	open.OperationScopeID, open.ProfileRef = 2, profileB.ProfileRef
+	if response := e.Handle(context.Background(), open); response.Success {
+		t.Fatal("operation 2 received operation 1's saved result")
+	}
+	// Each operation's rows carry its own lineage.
+	for stateID := range store.Rows("beaconcrypt") {
+		key, _ := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(stateID, rowPrefix))
+		la, lb := Lineage("beaconcrypt", 0, 1), Lineage("beaconcrypt", 0, 2)
+		if bytes.Contains(key, la[:]) == bytes.Contains(key, lb[:]) {
+			t.Fatalf("row %s does not belong to exactly one operation", stateID)
 		}
 	}
 }
 
-func TestNativePersistenceFailureIsUnresolvedEvenWithUnchangedCheckpoint(t *testing.T) {
-	for _, method := range []string{wire.Open, wire.Seal, wire.BeginSession} {
-		for _, advance := range []bool{false, true} {
-			t.Run(method+"/advance="+strconv.FormatBool(advance), func(t *testing.T) {
-				e, f, store := testEngine(t, Config{})
-				p := prepare(t, e)
-				s := beginSession(t, e, p)
-				r := sessionRequest(method, p, s, []byte("11|packet"))
-				if method == wire.BeginSession {
-					r = beginRequest(p)
-				}
-				before := bytes.Clone(store.state.StateBlob)
-				f.failPersistence, f.advanceFailure = true, advance
-				f.failReceive = method == wire.Open
-				f.failSend = method == wire.Seal
-				f.failRegistration = method == wire.BeginSession
-				failed := e.Handle(context.Background(), r)
-				requireFailure(t, failed, "native_persistence_failure", "unresolved")
-				if len(failed.Message) != 0 || e.native != nil {
-					t.Fatal("native persistence failure released output or retained its owner")
-				}
-				if _, journaled := store.results[r.RequestID]; !journaled {
-					t.Fatal("unresolved persistence outcome was not recorded immutably")
-				}
-				if unchanged := bytes.Equal(before, store.state.StateBlob); unchanged == advance {
-					t.Fatal("test did not exercise the requested checkpoint-change condition")
-				}
-				calls := f.decryptCalls + f.encryptCalls + f.registerCalls
-				again := e.Handle(context.Background(), r)
-				requireFailure(t, again, "native_persistence_failure", "unresolved")
-				if f.decryptCalls+f.encryptCalls+f.registerCalls != calls {
-					t.Fatal("immutable persistence failure re-executed a native operation")
-				}
-			})
+func TestStorageUsesTheRequestContext(t *testing.T) {
+	type key struct{}
+	store := mythicstore.New()
+	store.CheckContext = func(ctx context.Context) error {
+		if ctx.Value(key{}) != "request" {
+			return errors.New("storage call without the request's context")
 		}
+		return nil
+	}
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	ctx := context.WithValue(context.Background(), key{}, "request")
+	profile := e.Handle(ctx, testRequest(wire.PrepareProfile, testOperation))
+	if !profile.Success {
+		t.Fatalf("prepare: %+v", profile.Error)
+	}
+	if response := e.Handle(context.Background(), beginRequest(profile, newFakeBeacon())); response.Success {
+		t.Fatal("storage ran without the request's context")
+	}
+	adapter := newRowAdapter(store, "beaconcrypt")
+	if err := adapter.Begin(); !errors.Is(err, errUnbound) {
+		t.Fatalf("unbound adapter: %v", err)
 	}
 }
 
-func TestAuthenticatedIdentityMismatchNeverReturnsPlaintext(t *testing.T) {
-	e, f, store := testEngine(t, Config{})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	r := sessionRequest(wire.Open, p, s, []byte("11|sensitive"))
-	f.badAuthenticatedID = true
-	failed := e.Handle(context.Background(), r)
-	requireFailure(t, failed, "identity_mismatch", "unresolved")
-	if len(failed.Message) != 0 || e.native != nil {
-		t.Fatal("mismatched plaintext or handle escaped")
+func TestAdapterCommitsReadsAsExpectationsAndRefusesUnreadWrites(t *testing.T) {
+	store := mythicstore.New()
+	adapter := newRowAdapter(store, "ns")
+	defer adapter.bind(context.Background())()
+	write := func(read, write []byte) error {
+		if err := adapter.Begin(); err != nil {
+			return err
+		}
+		if read != nil {
+			if _, err := adapter.Load(read); err != nil {
+				return err
+			}
+		}
+		if err := adapter.Store(write, []byte("value")); err != nil {
+			_ = adapter.Rollback()
+			return err
+		}
+		return adapter.Commit()
 	}
-	if _, ok := store.results[r.RequestID]; !ok {
-		t.Fatal("native effect not checkpointed")
+	if err := write(nil, []byte("unread")); !errors.Is(err, errUnreadWrite) {
+		t.Fatalf("unread write: %v", err)
 	}
-}
-
-func TestExclusiveOwnerFencingAndLostAcquireAcknowledgement(t *testing.T) {
-	t.Run("takeover", func(t *testing.T) {
-		e, f, store := testEngine(t, Config{})
-		p := prepare(t, e)
-		s := beginSession(t, e, p)
-		other, err := New(Config{}, f, store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer other.Close()
-		if err = other.Activate(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		failed := e.Handle(context.Background(), sessionRequest(wire.Seal, p, s, []byte("hello")))
-		requireFailure(t, failed, "stale_owner", "unresolved")
-		if f.encryptCalls != 0 || !e.fenced {
-			t.Fatal("replaced worker performed native work")
-		}
-		requireFailure(t, e.Handle(context.Background(), testRequest(wire.Describe)), "owner_unavailable", "unresolved")
-	})
-	t.Run("lost acquire", func(t *testing.T) {
-		e, f, store := testEngine(t, Config{})
-		e.Close()
-		other, err := New(Config{}, f, store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer other.Close()
-		before := f.restoreCalls
-		store.loseAcquireAck = true
-		if err = other.Activate(context.Background()); err == nil {
-			t.Fatal("lost acquire acknowledgement accepted")
-		}
-		if f.restoreCalls != before || !other.fenced {
-			t.Fatal("uncertain ownership restored native state")
-		}
-		if err = other.Activate(context.Background()); !errors.Is(err, wire.ErrStaleWriter) {
-			t.Fatalf("uncertain worker reacquired: %v", err)
-		}
-	})
-}
-
-func TestAcquireUsesAtomicallyAcquiredMetadata(t *testing.T) {
-	e, f, store := testEngine(t, Config{})
-	e.Close()
-	replacement, err := New(Config{}, f, store)
-	if err != nil {
+	if err := write([]byte("row"), []byte("row")); err != nil {
 		t.Fatal(err)
 	}
-	defer replacement.Close()
-	newProfile := uuid.NewString()
-	store.beforeAcquire = func() {
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		var d ownerData
-		_ = json.Unmarshal(store.state.ProviderJSON, &d)
-		d.Profiles[newProfile] = profile{OperationID: 7}
-		store.state.ProviderJSON, _ = json.Marshal(d)
-		store.state.Revision++
+	stateID, _ := rowStateID([]byte("row"))
+	if row := store.Rows("ns")[stateID]; row.Revision != 1 || string(row.StateBlob) != "value" {
+		t.Fatalf("first write: %+v", row)
 	}
-	if err = replacement.Activate(context.Background()); err != nil {
+	// A transaction that writes nothing sends nothing.
+	store.ResetStats()
+	if err := adapter.Begin(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := replacement.data.Profiles[newProfile]; !ok {
-		t.Fatal("activation replaced newly committed mappings with pre-acquire metadata")
+	if value, err := adapter.Load([]byte("row")); err != nil || string(value) != "value" {
+		t.Fatal(value, err)
+	}
+	if err := adapter.Commit(); err != nil || store.Stats().Commits != 0 {
+		t.Fatalf("read-only transaction committed: %v %+v", err, store.Stats())
+	}
+	// While creating a server, a commit that would change a present row is
+	// refused before it is sent.
+	adapter.createOnly = true
+	store.ResetStats()
+	if err := write([]byte("row"), []byte("row")); !errors.Is(err, errCreateExisting) || store.Stats().Commits != 0 {
+		t.Fatalf("creation over an existing row: %v %+v", err, store.Stats())
+	}
+	adapter.createOnly = false
+	if _, err := rowStateID(make([]byte, maxRowKeyBytes+1)); err == nil {
+		t.Fatal("oversized key accepted")
+	}
+	if id, err := rowStateID(make([]byte, maxRowKeyBytes)); err != nil || len(id) > wire.MaxStateIDBytes || !validRowStateID(id) {
+		t.Fatalf("largest key: %q %v", id, err)
 	}
 }
 
-func TestInitializeIsExplicitCreateOnlyAndMissingStateNeverRekeys(t *testing.T) {
-	factory, store := &fakeFactory{}, newMemoryStore()
-	normal, err := New(Config{}, factory, store)
-	if err != nil {
-		t.Fatal(err)
+func TestSessionLimitRefusesRegistrationsAndCreatesNothing(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{ServerKID: 5, MaxSessions: 2}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	begin(t, e, profile)
+	begin(t, e, profile)
+	rows := len(store.Rows("beaconcrypt"))
+	requireFailure(t, e.Handle(context.Background(), beginRequest(profile, newFakeBeacon())), "capacity", wire.OutcomeRejected)
+	// Only the over-limit registration's replay marker was added.
+	if got := len(store.Rows("beaconcrypt")); got != rows+1 {
+		t.Fatalf("capacity refusal created rows: %d -> %d", rows, got)
 	}
-	defer normal.Close()
-	if err = normal.Activate(context.Background()); err == nil || factory.newCalls != 0 {
-		t.Fatal("missing state auto-created identity")
+	requireFailure(t, e.Handle(context.Background(), beginRequest(profile, newFakeBeacon())), "capacity", wire.OutcomeRejected)
+	if got := len(store.Rows("beaconcrypt")); got != rows+1 {
+		t.Fatal("a registration after the limit consumed a marker")
 	}
-	e, _, existing := testEngine(t, Config{})
-	e.Close()
-	another, err := New(Config{Initialize: true}, factory, existing)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer another.Close()
-	if err = another.Activate(context.Background()); !errors.Is(err, wire.ErrAlreadyExists) {
-		t.Fatalf("initializer replaced existing identity: %v", err)
-	}
+	// The limit applies per operation.
+	begin(t, e, prepare(t, e, testOperation+1))
 }
 
-func TestSessionAdmissionAndConcurrentSends(t *testing.T) {
-	e, f, _ := testEngine(t, Config{MaxSessions: 1})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	requireFailure(t, e.Handle(context.Background(), beginRequest(p)), "capacity", "rejected")
-	if f.registerCalls != 1 {
-		t.Fatal("capacity checked after native registration")
+func TestRowsAreFoundAgainAfterRestart(t *testing.T) {
+	store, factory := mythicstore.New(), &fakeFactory{}
+	first := testEngine(t, Config{}, store, factory)
+	profile := prepare(t, first, testOperation)
+	beacon, session := begin(t, first, profile)
+	mustHandle(t, first, sessionRequest(wire.Seal, session, []byte("before")))
+	first.Close()
+
+	restarted := testEngine(t, Config{}, store, factory)
+	mustHandle(t, restarted, sessionRequest(wire.Open, session, beacon.frame([]byte("after"))))
+	sealed := mustHandle(t, restarted, sessionRequest(wire.Seal, session, []byte("after")))
+	if frame, _ := parseFakeFrame(sealed.Message, "FS"); frame.seq != 3 || factory.created != 1 {
+		t.Fatalf("restart: sequence %d, identities %d", frame.seq, factory.created)
 	}
-	const count = 20
+	// A different namespace or server key ID is a different lineage.
+	other := testEngine(t, Config{ServerKID: 9}, store, factory)
+	requireFailure(t, other.Handle(context.Background(), sessionRequest(wire.Seal, session, []byte("x"))), "unavailable_session", wire.OutcomeRejected)
+}
+
+func TestConcurrentFirstProfilesCreateOneIdentity(t *testing.T) {
+	store, factory := mythicstore.New(), &fakeFactory{}
+	engines := []*Engine{testEngine(t, Config{}, store, factory), testEngine(t, Config{}, store, factory)}
 	var wg sync.WaitGroup
-	out := make(chan wire.Response, count)
-	for i := 0; i < count; i++ {
+	profiles := make([]wire.Response, 8)
+	for i := range profiles {
 		wg.Add(1)
-		go func(i int) {
+		go func() {
 			defer wg.Done()
-			out <- e.Handle(context.Background(), sessionRequest(wire.Seal, p, s, []byte(strconv.Itoa(i))))
-		}(i)
+			profiles[i] = engines[i%2].Handle(context.Background(), testRequest(wire.PrepareProfile, testOperation))
+		}()
 	}
 	wg.Wait()
-	close(out)
-	seen := map[string]bool{}
-	for response := range out {
-		if !response.Success {
-			t.Fatalf("concurrent send failed: %+v", response.Error)
+	for _, profile := range profiles {
+		if !profile.Success || !bytes.Equal(profile.AgentConfig, profiles[0].AgentConfig) {
+			t.Fatalf("concurrent profiles: %+v", profile.Error)
 		}
-		if seen[string(response.Message)] {
-			t.Fatal("native counter reused")
-		}
-		seen[string(response.Message)] = true
 	}
-	if f.encryptCalls != count {
-		t.Fatalf("wrong native send count %d", f.encryptCalls)
+	if factory.created != 1 || len(store.Rows("beaconcrypt")) != 2 {
+		t.Fatalf("identities=%d rows=%d", factory.created, len(store.Rows("beaconcrypt")))
 	}
 }
 
-func TestExportFailureNeverReturnsOutput(t *testing.T) {
-	e, f, _ := testEngine(t, Config{})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	f.failExport = true
-	result := e.Handle(context.Background(), sessionRequest(wire.Seal, p, s, []byte("hello")))
-	requireFailure(t, result, "checkpoint_unavailable", "unresolved")
-	if len(result.Message) != 0 || e.native != nil {
-		t.Fatal("unexported result escaped")
+func TestRequestsWithoutAProvisionedOperationCreateNothing(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := wire.Response{OperationScopeID: testOperation, ProfileRef: profileRef(testOperation), Namespace: "beaconcrypt"}
+	requireFailure(t, e.Handle(context.Background(), beginRequest(profile, newFakeBeacon())), "unavailable_profile", wire.OutcomeRejected)
+	stateID, _ := rowStateID([]byte("anything"))
+	session := wire.Response{OperationScopeID: testOperation, SessionRef: sessionRef(1), Namespace: "beaconcrypt", StateID: stateID}
+	requireFailure(t, e.Handle(context.Background(), sessionRequest(wire.Seal, session, []byte("x"))), "unavailable_session", wire.OutcomeRejected)
+	if len(store.Rows("beaconcrypt")) != 0 {
+		t.Fatal("unprovisioned requests created rows")
 	}
 }
 
-func TestStagingRetryAndOperationClaims(t *testing.T) {
-	e, f, _ := testEngine(t, Config{})
-	p := prepare(t, e)
-	r := beginRequest(p)
-	first := mustHandle(t, e, r)
-	r.AuthContext = "renewed-auth"
-	again := mustHandle(t, e, r)
-	if f.registerCalls != 1 || first.SessionRef != again.SessionRef || !bytes.Equal(first.Message, again.Message) {
-		t.Fatal("staging retry registered another session")
-	}
-	other := beginRequest(p)
-	other.OperationScopeID++
-	requireFailure(t, e.Handle(context.Background(), other), "unavailable_session", "rejected")
-	open := sessionRequest(wire.Open, p, first, []byte("11|message"))
-	open.OperationScopeID++
-	requireFailure(t, e.Handle(context.Background(), open), "unavailable_session", "rejected")
-	wrongState := sessionRequest(wire.Seal, p, first, []byte("message"))
-	wrongState.StateID = "another-owner"
-	requireFailure(t, e.Handle(context.Background(), wrongState), "unavailable_session", "rejected")
-	if f.registerCalls != 1 || f.encryptCalls != 0 || f.decryptCalls != 0 {
-		t.Fatal("unauthorized claims reached native operations")
-	}
-}
-
-func TestRestoreRejectsIdentityMetadataMismatch(t *testing.T) {
-	for name, corrupt := range map[string]func(*ownerData){
-		"identity":        func(data *ownerData) { data.IdentityPK = []byte("wrong-public-key") },
-		"mldsa":           func(data *ownerData) { data.MLDSAPK = []byte("wrong-mldsa-key") },
-		"missing mldsa":   func(data *ownerData) { data.MLDSAPK = nil },
-		"pre-0.7 version": func(data *ownerData) { data.Version = 1 },
+func TestRequestValidationBeforeStorage(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	beacon, session := begin(t, e, profile)
+	store.ResetStats()
+	for name, mutate := range map[string]func(*wire.Request){
+		"session ref":       func(r *wire.Request) { r.SessionRef = "peer:01" },
+		"state ID":          func(r *wire.Request) { r.StateID = "other" },
+		"namespace":         func(r *wire.Request) { r.Namespace = "other" },
+		"profile":           func(r *wire.Request) { r.ProfileRef = profileRef(testOperation + 1) },
+		"another peer":      func(r *wire.Request) { r.SessionRef = sessionRef(beacon.keyID + 1) },
+		"oversized message": func(r *wire.Request) { r.Message = make([]byte, MaxProviderMessageBytes+1) },
 	} {
-		t.Run(name, func(t *testing.T) { testRestoreRejectsMetadata(t, corrupt) })
-	}
-}
-
-func testRestoreRejectsMetadata(t *testing.T, corrupt func(*ownerData)) {
-	e, f, store := testEngine(t, Config{})
-	e.Close()
-	store.mu.Lock()
-	var data ownerData
-	_ = json.Unmarshal(store.state.ProviderJSON, &data)
-	corrupt(&data)
-	store.state.ProviderJSON, _ = json.Marshal(data)
-	store.mu.Unlock()
-	other, err := New(Config{}, f, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	if err = other.Activate(context.Background()); err == nil {
-		t.Fatal("mismatched identity accepted")
-	}
-	if other.native != nil {
-		t.Fatal("unverified owner retained")
-	}
-}
-
-func TestMissingIndexedResultCannotReexecuteNative(t *testing.T) {
-	e, f, store := testEngine(t, Config{})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	r := sessionRequest(wire.Seal, p, s, []byte("message"))
-	mustHandle(t, e, r)
-	store.mu.Lock()
-	delete(store.results, r.RequestID)
-	store.mu.Unlock()
-	requireFailure(t, e.Handle(context.Background(), r), "result_unavailable", "unresolved")
-	if f.encryptCalls != 1 {
-		t.Fatal("missing immutable result caused native reexecution")
-	}
-}
-
-func TestReadOnlyQueriesDoNotConsumeAdmissionOrFreezeUnknownResult(t *testing.T) {
-	e, _, store := testEngine(t, Config{MaxRequests: 3})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	for i := 0; i < 30; i++ {
-		mustHandle(t, e, testRequest(wire.Describe))
-	}
-	target := sessionRequest(wire.Seal, p, s, []byte("later"))
-	query := testRequest(wire.GetOperation)
-	query.LookupRequestID = target.RequestID
-	requireFailure(t, e.Handle(context.Background(), query), "result_unavailable", "unresolved")
-	if len(e.data.Requests) != 2 {
-		t.Fatalf("read queries consumed request slots: %d", len(e.data.Requests))
-	}
-	committed := mustHandle(t, e, target)
-	recovered := mustHandle(t, e, query)
-	if !bytes.Equal(committed.Message, recovered.Message) {
-		t.Fatal("same lookup request did not observe later target commit")
-	}
-	if len(e.data.Requests) != 3 {
-		t.Fatal("lookup persisted a new request index")
-	}
-	if _, ok := store.results[query.RequestID]; ok {
-		t.Fatal("lookup journaled duplicate result")
-	}
-}
-
-func TestProviderMessageLimitMatchesCompleteFrameBudget(t *testing.T) {
-	if _, err := New(Config{MaxMessageBytes: MaxProviderMessageBytes + 1}, &fakeFactory{}, newMemoryStore()); err == nil {
-		t.Fatal("accepted a message limit above the complete Beaconcrypt frame budget")
-	}
-	e, err := New(Config{MaxMessageBytes: MaxProviderMessageBytes}, &fakeFactory{}, newMemoryStore())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	if e.Capabilities().MaxMessageBytes != 32<<20 {
-		t.Fatal("complete frame limit was not advertised")
-	}
-}
-
-func TestFirstRevocationHasReservedJournalSlot(t *testing.T) {
-	e, f, store := testEngine(t, Config{MaxRequests: 2})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	requireFailure(t, e.Handle(context.Background(), sessionRequest(wire.Seal, p, s, []byte("full"))), "capacity", "rejected")
-	revoke := sessionRequest(wire.RevokeSession, p, s, nil)
-	mustHandle(t, e, revoke)
-	if ordinaryRequestCount(e.data) != 2 || len(e.data.Requests) != 3 || f.encryptCalls != 0 {
-		t.Fatal("first revocation did not use its reserved slot")
-	}
-	count := len(e.data.Requests)
-	requireFailure(t, e.Handle(context.Background(), sessionRequest(wire.RevokeSession, p, s, nil)), "already_revoked", "rejected")
-	if len(e.data.Requests) != count {
-		t.Fatal("repeated revocation allocated another receipt")
-	}
-	lookup := testRequest(wire.GetOperation)
-	lookup.LookupRequestID = revoke.RequestID
-	mustHandle(t, e, lookup)
-	e.Close()
-	restored, err := New(Config{MaxRequests: 2}, f, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restored.Close()
-	if err = restored.Activate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	mustHandle(t, restored, revoke)
-	requireFailure(t, restored.Handle(context.Background(), sessionRequest(wire.Seal, p, s, []byte("revoked"))), "unavailable_session", "rejected")
-}
-
-func TestFirstRevocationHasReservedMetadataSpace(t *testing.T) {
-	e, f, store := testEngine(t, Config{MaxRequests: 100000})
-	p := prepare(t, e)
-	s := beginSession(t, e, p)
-	// Seed a realistic journal just below the storage envelope limit, then use
-	// public operations to reach normal admission exhaustion. Results for the
-	// fixture entries are irrelevant because none of those IDs are queried.
-	index := requestIndex{Digest: strings.Repeat("0", 64), OperationID: 7, Method: wire.Seal, SessionRef: s.SessionRef}
-	entry, err := json.Marshal(map[string]requestIndex{uuid.Nil.String(): index})
-	if err != nil {
-		t.Fatal(err)
-	}
-	initial, err := json.Marshal(e.data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	count := (wire.MaxProviderJSONBytes - len(initial) - 2048) / (len(entry) - 1)
-	for i := 0; i < count; i++ {
-		e.data.Requests[uuid.NewString()] = index
-	}
-	seeded, err := json.Marshal(e.data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.mu.Lock()
-	store.state.ProviderJSON = bytes.Clone(seeded)
-	store.mu.Unlock()
-	e.head.ProviderJSON = seeded
-	exhausted := false
-	for i := 0; i < 20; i++ {
-		before := f.encryptCalls
-		response := e.Handle(context.Background(), sessionRequest(wire.Seal, p, s, []byte("fill")))
-		if !response.Success {
-			requireFailure(t, response, "capacity", "rejected")
-			if f.encryptCalls != before {
-				t.Fatal("metadata capacity checked after native send")
+		t.Run(name, func(t *testing.T) {
+			request := sessionRequest(wire.Open, session, beacon.frame([]byte("x")))
+			mutate(&request)
+			if response := e.Handle(context.Background(), request); response.Success || response.Error.Outcome != wire.OutcomeRejected {
+				t.Fatalf("invalid request accepted: %+v", response)
 			}
-			exhausted = true
-			break
-		}
+		})
 	}
-	if !exhausted {
-		t.Fatal("fixture did not reach metadata admission limit")
+	if stats := store.Stats(); stats.Commits != 0 {
+		t.Fatalf("invalid requests committed: %+v", stats)
 	}
-	revoke := sessionRequest(wire.RevokeSession, p, s, nil)
-	mustHandle(t, e, revoke)
-	saved, err := store.Load(context.Background(), e.key)
-	if err != nil {
-		t.Fatal(err)
+	// A corrupted frame is an ordinary rejection that changes nothing.
+	frame := beacon.frame([]byte("x"))
+	frame[len(frame)-1] ^= 1
+	requireFailure(t, e.Handle(context.Background(), sessionRequest(wire.Open, session, frame)), "authentication_failed", wire.OutcomeRejected)
+	malformed := beginRequest(profile, newFakeBeacon())
+	malformed.Message, _ = json.Marshal(map[string]string{"action": "staging", "session_id": "s", "data": base64.StdEncoding.EncodeToString([]byte("not a registration"))})
+	requireFailure(t, e.Handle(context.Background(), malformed), "invalid_input", wire.OutcomeRejected)
+	if stats := store.Stats(); stats.Commits != 0 {
+		t.Fatalf("rejections committed: %+v", stats)
 	}
-	if len(saved.ProviderJSON) > wire.MaxProviderJSONBytes {
-		t.Fatal("revocation exceeded storage metadata limit")
-	}
-	e.Close()
-	restored, err := New(Config{MaxRequests: 100000}, f, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restored.Close()
-	if err = restored.Activate(context.Background()); err != nil {
-		t.Fatalf("full revoked journal failed to restore: %v", err)
-	}
-	mustHandle(t, restored, revoke)
 }
 
-func TestRestoreRejectsMissingRevocationReserveAndDuplicateReceipts(t *testing.T) {
-	t.Run("no metadata reserve", func(t *testing.T) {
-		e, f, store := testEngine(t, Config{MaxRequests: 100000})
-		p := prepare(t, e)
-		s := beginSession(t, e, p)
-		index := requestIndex{Digest: strings.Repeat("0", 64), OperationID: 7, Method: wire.Seal, SessionRef: s.SessionRef}
-		initial, err := json.Marshal(e.data)
-		if err != nil {
-			t.Fatal(err)
+func TestSealThatConsumesStateWithoutUsableOutputIsSaved(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	_, session := begin(t, e, profile)
+	// The fake's frame overhead makes this plaintext one byte too large.
+	seal := sessionRequest(wire.Seal, session, make([]byte, MaxProviderMessageBytes-25))
+	requireFailure(t, e.Handle(context.Background(), seal), "native_failure", wire.OutcomeRejected)
+	requireFailure(t, e.Handle(context.Background(), seal), "native_failure", wire.OutcomeRejected)
+	if row := store.Rows("beaconcrypt")[session.StateID]; row.Revision != 2 {
+		t.Fatalf("consumed state was not saved exactly once: revision %d", row.Revision)
+	}
+	exact := sessionRequest(wire.Seal, session, make([]byte, MaxProviderMessageBytes-26))
+	if sealed := mustHandle(t, e, exact); len(sealed.Message) != MaxProviderMessageBytes {
+		t.Fatalf("maximum frame: %d bytes", len(sealed.Message))
+	}
+}
+
+func TestEngineConfiguration(t *testing.T) {
+	for _, config := range []Config{{Namespace: "bad namespace"}, {MaxSessions: -1}, {ResultRetentionSeconds: -1}} {
+		if _, err := New(config, &fakeFactory{}, mythicstore.New()); err == nil {
+			t.Fatalf("invalid configuration accepted: %+v", config)
 		}
-		entry, err := json.Marshal(map[string]requestIndex{uuid.Nil.String(): index})
-		if err != nil {
-			t.Fatal(err)
-		}
-		count := (wire.MaxProviderJSONBytes - len(initial)) / (len(entry) - 1)
-		for i := 0; i < count; i++ {
-			e.data.Requests[uuid.NewString()] = index
-		}
-		encoded, err := json.Marshal(e.data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		store.mu.Lock()
-		store.state.ProviderJSON = encoded
-		store.mu.Unlock()
-		e.Close()
-		restored, err := New(Config{MaxRequests: 100000}, f, store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer restored.Close()
-		if err = restored.Activate(context.Background()); err == nil {
-			t.Fatal("restored active sessions without reserved metadata space")
-		}
-	})
-	t.Run("duplicate revocation receipts", func(t *testing.T) {
-		e, f, store := testEngine(t, Config{})
-		p := prepare(t, e)
-		s := beginSession(t, e, p)
-		r := sessionRequest(wire.RevokeSession, p, s, nil)
-		mustHandle(t, e, r)
-		e.data.Requests[uuid.NewString()] = e.data.Requests[r.RequestID]
-		encoded, err := json.Marshal(e.data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		store.mu.Lock()
-		store.state.ProviderJSON = encoded
-		store.mu.Unlock()
-		e.Close()
-		restored, err := New(Config{}, f, store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer restored.Close()
-		if err = restored.Activate(context.Background()); err == nil {
-			t.Fatal("accepted more than one reserved receipt for a session")
-		}
-	})
+	}
+	if _, err := New(Config{}, nil, mythicstore.New()); err == nil {
+		t.Fatal("missing factory accepted")
+	}
+	e := testEngine(t, Config{}, mythicstore.New(), &fakeFactory{})
+	e.Close()
+	requireFailure(t, e.Handle(context.Background(), testRequest(wire.PrepareProfile, 1)), "owner_unavailable", wire.OutcomeUnresolved)
+	if got := fmt.Sprint(e.Capabilities().ResultRetentionSeconds); got != "86400" {
+		t.Fatalf("default retention %s", got)
+	}
 }

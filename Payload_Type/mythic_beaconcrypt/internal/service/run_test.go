@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/engine"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/storage"
 	testbroker "github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/broker"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
 	"github.com/MythicMeta/MythicContainer/rabbitmq"
 	"github.com/google/uuid"
@@ -45,8 +45,8 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeLifecycleBroker(t, peer)
-	config := lifecycleConfig{Config: Config{Name: "beaconcrypt-test-" + uuid.NewString(), AMQPURL: address, RPCTimeout: 2 * time.Second, Description: "Lifecycle test provider", Version: "1.0.0"}, Engine: engine.Config{Namespace: "test", StateID: "owner", MaxMessageBytes: 4096, ResultRetentionSeconds: 3600}}
-	config.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{engine.Scheme}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: config.Engine.MaxMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
+	config := lifecycleConfig{Config: Config{Name: "beaconcrypt-test-" + uuid.NewString(), AMQPURL: address, RPCTimeout: 2 * time.Second, Description: "Lifecycle test provider", Version: "1.0.0"}, Engine: engine.Config{Namespace: "test", ResultRetentionSeconds: 3600}}
+	config.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{engine.Scheme}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: engine.MaxProviderMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
 	route, err := wire.RoutingKey(config.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 		if err := json.Unmarshal(body, &message); err != nil {
 			return nil, err
 		}
-		if message.ContainerVersion != ContainerVersion || message.Container.Name != config.Name || message.Container.Type != "crypto" || message.Container.Capabilities.MaxMessageBytes != config.Engine.MaxMessageBytes {
+		if message.ContainerVersion != ContainerVersion || message.Container.Name != config.Name || message.Container.Type != "crypto" || message.Container.Capabilities.MaxMessageBytes != engine.MaxProviderMessageBytes {
 			return nil, errors.New("invalid crypto worker sync")
 		}
 		probe, err := testbroker.Connect(ctx, address)
@@ -91,21 +91,31 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	durable := &lifecycleStorage{name: config.Name, syncs: &syncs, results: map[string]wire.OperationResult{}, secondActivation: make(chan struct{})}
-	_, err = peer.ConsumeRPC(ctx, storage.Route, durable.handle)
+	durable := mythicstore.New()
+	durable.CheckContext = func(ctx context.Context) error {
+		if token, ok := rabbitmq.AuthTokenFromContext(ctx); !ok || token != "mctx_lifecycle-campaign-17" {
+			return errors.New("storage call lost transient Mythic authorization header")
+		}
+		if syncs.Load() == 0 {
+			return errors.New("storage used before worker sync")
+		}
+		return nil
+	}
+	_, err = peer.ConsumeRPC(ctx, storage.Route, func(ctx context.Context, body []byte) ([]byte, error) {
+		return durable.Handle(ctx, config.Name, body)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	worker := startLifecycleWorker(t, ctx, config, "create")
 	waitForLifecycleSync(t, ctx, worker, &syncs, 1)
-	if durable.acquires.Load() != 0 {
-		t.Fatal("startup created a campaign before profile preparation")
+	if stats := durable.Stats(); stats != (mythicstore.Stats{}) {
+		t.Fatalf("startup used storage before profile preparation: %+v", stats)
 	}
-	before := durable.acquires.Load()
 	duplicate := startLifecycleWorker(t, ctx, config, "duplicate")
 	duplicate.wait(t)
-	if durable.acquires.Load() != before {
-		t.Fatal("duplicate SDK worker stole owner fence before acquiring exclusive queues")
+	if stats := durable.Stats(); stats != (mythicstore.Stats{}) {
+		t.Fatal("duplicate SDK worker used storage before acquiring exclusive queues")
 	}
 	invalidReply, err := peer.Call(ctx, route, []byte(`{"success":true}`))
 	if err != nil {
@@ -117,34 +127,11 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 	if json.Unmarshal(invalidReply, &rejected) != nil || rejected.Success {
 		t.Fatal("input without Mythic authorization was accepted")
 	}
-	request := wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 17, Method: wire.Describe, AuthContext: "mctx_lifecycle-campaign-17"}
-	requestJSON, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requestCtx := rabbitmq.NewContextWithAuthToken(ctx, request.AuthContext)
-	reply, err := peer.Call(requestCtx, route, requestJSON)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Preparing a profile crosses SDK RPC and the JSON storage API: it creates
+	// the operation's identity rows in one commit, retaining only business data.
+	accepted := wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 17, Method: wire.PrepareProfile, Scheme: engine.Scheme, AuthContext: "mctx_lifecycle-campaign-17"}
+	requestCtx := rabbitmq.NewContextWithAuthToken(ctx, accepted.AuthContext)
 	var response wire.Response
-	if err = json.Unmarshal(reply, &response); err != nil {
-		t.Fatal(err)
-	}
-	if err = response.Validate(request); err != nil {
-		t.Fatal(err)
-	}
-	var capabilities wire.Capabilities
-	if err = json.Unmarshal(response.ProviderJSON, &capabilities); err != nil {
-		t.Fatal(err)
-	}
-	if capabilities.MaxMessageBytes != config.Engine.MaxMessageBytes || capabilities.ResultRetentionSeconds != config.Engine.ResultRetentionSeconds {
-		t.Fatal("business response differs from synced capabilities")
-	}
-	// An accepted state-changing operation crosses SDK RPC, the JSON storage
-	// API, and the atomic provider journal while retaining only business data.
-	accepted := request
-	accepted.RequestID, accepted.Method, accepted.Scheme = uuid.NewString(), wire.PrepareProfile, engine.Scheme
 	acceptedJSON, err := json.Marshal(accepted)
 	if err != nil {
 		t.Fatal(err)
@@ -156,11 +143,12 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 	if err = json.Unmarshal(acceptedReply, &response); err != nil {
 		t.Fatal(err)
 	}
-	if err = response.Validate(accepted); err != nil {
-		t.Fatal(err)
+	if err = response.Validate(accepted); err != nil || !response.Success {
+		t.Fatalf("prepare profile: %+v %v", response.Error, err)
 	}
-	if response.StateID != "owner/campaign/17" || durable.acquires.Load() != 1 {
-		t.Fatal("profile preparation did not create exactly one campaign owner")
+	created := response
+	if rows := durable.Rows("test"); len(rows) != 2 || rows[created.StateID].Revision != 1 || durable.Stats().Commits != 1 {
+		t.Fatalf("profile preparation did not create exactly one identity: %d rows, %+v", len(rows), durable.Stats())
 	}
 	resync, err := peer.Call(ctx, config.Name+"_consuming_container_rpc_resync", []byte(`{"name":"`+config.Name+`"}`))
 	if err != nil {
@@ -173,43 +161,31 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Closing the captured SDK connection must stop this worker; an SDK
-	// reconnect must never preserve a live native owner in the same process.
+	// reconnect must never preserve a live native server in the same process.
 	worker.control(t, "disconnect")
 	worker.wait(t)
 
-	// Retrying the prepared profile restores only its campaign and returns the
-	// committed result. Startup itself does not acquire campaign state.
+	// After a restart the operation's rows are opened, not created again, and
+	// only when a request needs them.
 	restored := startLifecycleWorker(t, ctx, config, "restore")
 	waitForLifecycleSync(t, ctx, restored, &syncs, 3)
-	if durable.acquires.Load() != 1 {
-		t.Fatal("restart eagerly acquired campaign state")
-	}
-	cachedReply, err := peer.Call(requestCtx, route, acceptedJSON)
+	commits := durable.Stats().Commits
+	retried, err := peer.Call(requestCtx, route, acceptedJSON)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = json.Unmarshal(cachedReply, &response); err != nil {
+	if err = json.Unmarshal(retried, &response); err != nil {
 		t.Fatal(err)
 	}
-	if !response.Success || response.StateID != "owner/campaign/17" {
-		t.Fatal("restored campaign did not return its retained profile")
-	}
-	select {
-	case <-durable.secondActivation:
-	case <-ctx.Done():
-		t.Fatal("campaign was not restored after restart")
+	if !response.Success || response.StateID != created.StateID || !bytes.Equal(response.AgentConfig, created.AgentConfig) || durable.Stats().Commits != commits {
+		t.Fatal("restarted worker did not return the same profile material from the stored identity")
 	}
 	restored.control(t, "stop")
 	restored.wait(t)
 
-	durable.mu.Lock()
-	defer durable.mu.Unlock()
-	if _, ok := durable.results[accepted.RequestID]; !ok {
-		t.Fatal("accepted profile result was not committed")
-	}
-	for _, result := range durable.results {
-		if strings.Contains(string(result.Result), request.AuthContext) || strings.Contains(string(result.Result), "startup-token-must-not-be-retained") {
-			t.Fatal("transient authorization persisted in immutable result")
+	for stateID, row := range durable.Rows("test") {
+		if strings.Contains(string(row.StateBlob), accepted.AuthContext) || strings.Contains(string(row.StateBlob), "startup-token-must-not-be-retained") || strings.Contains(stateID, accepted.AuthContext) {
+			t.Fatal("transient authorization persisted in provider state")
 		}
 	}
 }
@@ -245,20 +221,20 @@ func TestSDKLifecycleWorker(t *testing.T) {
 	}()
 	factory := &lifecycleFactory{}
 	err := Run(ctx, config.Config, func(store storage.Store) (Backend, error) {
-		return engine.NewCampaigns(config.Engine, factory, store)
+		return engine.New(config.Engine, factory, store)
 	})
 	switch mode {
 	case "create":
-		if err == nil || factory.created.Load() != 1 || factory.restored.Load() != 1 {
-			t.Fatalf("lazy campaign creation failed: error=%v created=%d restored=%d", err, factory.created.Load(), factory.restored.Load())
+		if err == nil || factory.created.Load() != 1 || factory.opened.Load() != 1 {
+			t.Fatalf("lazy creation failed: error=%v created=%d opened=%d", err, factory.created.Load(), factory.opened.Load())
 		}
 	case "restore":
-		if err == nil || factory.created.Load() != 0 || factory.restored.Load() != 1 {
-			t.Fatalf("restored SDK worker lifecycle failed: error=%v created=%d restored=%d", err, factory.created.Load(), factory.restored.Load())
+		if err == nil || factory.created.Load() != 0 || factory.opened.Load() != 1 {
+			t.Fatalf("restored SDK worker lifecycle failed: error=%v created=%d opened=%d", err, factory.created.Load(), factory.opened.Load())
 		}
 	case "duplicate":
-		if err == nil || factory.created.Load() != 0 || factory.restored.Load() != 0 {
-			t.Fatalf("duplicate worker reached native owner: error=%v created=%d restored=%d", err, factory.created.Load(), factory.restored.Load())
+		if err == nil || factory.created.Load() != 0 || factory.opened.Load() != 0 {
+			t.Fatalf("duplicate worker reached native state: error=%v created=%d opened=%d", err, factory.created.Load(), factory.opened.Load())
 		}
 	default:
 		t.Fatal("unexpected subprocess mode")
@@ -350,136 +326,74 @@ func closeLifecycleBroker(t *testing.T, broker *testbroker.Broker) {
 	}
 }
 
-type lifecycleFactory struct{ created, restored atomic.Int32 }
+// lifecycleFactory reads and writes an identity row through the engine's row
+// store, so profile preparation crosses the storage RPC. It has no protocol.
+type lifecycleFactory struct{ created, opened atomic.Int32 }
 
-func (f *lifecycleFactory) New(uint64) (engine.Native, error) {
+func lifecycleIdentityKey(lineage [32]byte) []byte { return append([]byte("identity"), lineage[:]...) }
+
+func lifecycleTransaction(store engine.RowStore, body func() error) error {
+	if err := store.Begin(); err != nil {
+		_ = store.Rollback()
+		return err
+	}
+	if err := body(); err != nil {
+		_ = store.Rollback()
+		return err
+	}
+	if err := store.Commit(); err != nil {
+		_ = store.Rollback()
+		return err
+	}
+	return nil
+}
+
+func (f *lifecycleFactory) Create(_ uint64, store engine.RowStore, lineage [32]byte) (engine.Server, error) {
+	err := lifecycleTransaction(store, func() error {
+		for _, key := range [][]byte{lifecycleIdentityKey(lineage), append([]byte("allocator"), lineage[:]...)} {
+			if value, err := store.Load(key); err != nil || value != nil {
+				return errors.Join(err, errors.New("lineage exists"))
+			}
+			if err := store.Store(key, []byte("test-native-row")); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 	f.created.Add(1)
-	return lifecycleNative{}, nil
+	return lifecycleServer{}, nil
 }
-func (f *lifecycleFactory) Restore([]byte) (engine.Native, error) {
-	f.restored.Add(1)
-	return lifecycleNative{}, nil
+
+func (f *lifecycleFactory) Open(store engine.RowStore, lineage [32]byte) (engine.Server, error) {
+	f.opened.Add(1)
+	err := lifecycleTransaction(store, func() error {
+		value, err := store.Load(lifecycleIdentityKey(lineage))
+		if err == nil && value == nil {
+			err = engine.ErrMissingIdentity
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return lifecycleServer{}, nil
 }
+
 func (*lifecycleFactory) SenderKeyID([]byte) (uint64, error) {
 	return 0, errors.New("not a protocol test")
 }
 
-type lifecycleNative struct{}
+type lifecycleServer struct{}
 
-func (lifecycleNative) IdentityPK() ([]byte, error)     { return []byte("test-public-key"), nil }
-func (lifecycleNative) MLDSAPublicKey() ([]byte, error) { return []byte("test-mldsa-key"), nil }
-func (lifecycleNative) Export() ([]byte, error)         { return []byte("test-native-checkpoint"), nil }
-func (lifecycleNative) Register([]byte, []byte) (engine.Registration, error) {
-	return engine.Registration{}, errors.New("not a protocol test")
+func (lifecycleServer) IdentityPK() ([]byte, error)     { return []byte("test-public-key"), nil }
+func (lifecycleServer) MLDSAPublicKey() ([]byte, error) { return []byte("test-mldsa-key"), nil }
+func (lifecycleServer) Transaction(func(engine.Session) ([]byte, error)) ([]byte, error) {
+	return nil, errors.New("not a protocol test")
 }
-func (lifecycleNative) Encrypt(uint64, []byte) (engine.Update, error) {
-	return engine.Update{}, errors.New("not a protocol test")
+func (lifecycleServer) RegistrationTransaction(func(engine.Session) (engine.Decision, error), func(engine.Session, []byte) ([]byte, error)) ([]byte, error) {
+	return nil, errors.New("not a protocol test")
 }
-func (lifecycleNative) Decrypt([]byte) (engine.Update, error) {
-	return engine.Update{}, errors.New("not a protocol test")
-}
-func (lifecycleNative) Close() {}
-
-type lifecycleStorage struct {
-	mu               sync.Mutex
-	name             string
-	syncs            *atomic.Int32
-	state            *wire.StoredState
-	results          map[string]wire.OperationResult
-	acquires         atomic.Int32
-	secondActivation chan struct{}
-}
-
-func (s *lifecycleStorage) handle(ctx context.Context, body []byte) ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if token, ok := rabbitmq.AuthTokenFromContext(ctx); !ok || token != "mctx_lifecycle-campaign-17" {
-		return nil, errors.New("storage call lost transient Mythic authorization header")
-	}
-	var request struct {
-		APIVersion   int             `json:"api_version"`
-		RequestID    string          `json:"request_id"`
-		ProviderName string          `json:"provider_name"`
-		Method       string          `json:"method"`
-		Input        json.RawMessage `json:"input"`
-	}
-	if err := json.Unmarshal(body, &request); err != nil {
-		return nil, err
-	}
-	if request.APIVersion != wire.APIVersion || request.ProviderName != s.name || s.syncs.Load() == 0 {
-		return nil, errors.New("storage used before worker sync or with wrong provider")
-	}
-	var result any
-	var failure *wire.Failure
-	switch request.Method {
-	case "load":
-		if s.state == nil {
-			failure = &wire.Failure{Code: "not_found"}
-		} else {
-			result = *s.state
-		}
-	case "create":
-		var input wire.CreateStateRequest
-		if err := json.Unmarshal(request.Input, &input); err != nil {
-			return nil, err
-		}
-		if s.state != nil {
-			failure = &wire.Failure{Code: "already_exists"}
-		} else {
-			s.state = &wire.StoredState{StateKey: input.StateKey, StateBlob: input.StateBlob, ProviderJSON: input.ProviderJSON}
-			result = *s.state
-		}
-	case "acquire":
-		var input wire.AcquireStateRequest
-		if err := json.Unmarshal(request.Input, &input); err != nil {
-			return nil, err
-		}
-		if s.state == nil || s.state.OwnerEpoch != input.ExpectedOwnerEpoch {
-			failure = &wire.Failure{Code: "stale_writer"}
-		} else {
-			s.state.OwnerEpoch++
-			s.acquires.Add(1)
-			result = *s.state
-		}
-	case "commit":
-		var input wire.CommitStateRequest
-		if err := json.Unmarshal(request.Input, &input); err != nil {
-			return nil, err
-		}
-		if s.state == nil || s.state.OwnerEpoch != input.OwnerEpoch || s.state.Revision != input.ExpectedRevision {
-			failure = &wire.Failure{Code: "stale_writer"}
-		} else {
-			s.state.Revision++
-			s.state.StateBlob = input.StateBlob
-			s.state.ProviderJSON = input.ProviderJSON
-			s.results[input.RequestID] = wire.OperationResult{StateKey: input.StateKey, RequestID: input.RequestID, InputDigest: input.InputDigest, Revision: s.state.Revision, Result: input.Result}
-			result = wire.CommitResult{Revision: s.state.Revision, Result: input.Result}
-			if s.acquires.Load() == 2 && strings.HasPrefix(input.RequestID, "activation:") {
-				close(s.secondActivation)
-			}
-		}
-	case "get_result":
-		var input wire.LookupResultRequest
-		if err := json.Unmarshal(request.Input, &input); err != nil {
-			return nil, err
-		}
-		if saved, ok := s.results[input.RequestID]; ok {
-			if saved.InputDigest == input.InputDigest {
-				result = saved
-			} else {
-				failure = &wire.Failure{Code: "request_conflict"}
-			}
-		} else {
-			failure = &wire.Failure{Code: "not_found"}
-		}
-	default:
-		return nil, errors.New("unexpected storage method")
-	}
-	response := map[string]any{"api_version": wire.APIVersion, "request_id": request.RequestID, "provider_name": request.ProviderName, "success": failure == nil}
-	if failure != nil {
-		response["error"] = failure
-	} else {
-		response["result"] = result
-	}
-	return json.Marshal(response)
-}
+func (lifecycleServer) Close() {}

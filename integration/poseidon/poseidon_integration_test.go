@@ -73,7 +73,7 @@ func TestPoseidonBeaconcryptMythicE2E(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	seedPoseidonHTTPProfile(t, db)
-	providerEnv := map[string]string{"RABBITMQ_URL": brokerURL, "BEACONCRYPT_PROVIDER_NAME": providerName, "BEACONCRYPT_NAMESPACE": "poseidon-e2e", "BEACONCRYPT_STATE_ID": "server", "BEACONCRYPT_RPC_TIMEOUT": "20s", "DEBUG_LEVEL": "warning"}
+	providerEnv := map[string]string{"RABBITMQ_URL": brokerURL, "BEACONCRYPT_PROVIDER_NAME": providerName, "BEACONCRYPT_NAMESPACE": "poseidon-e2e", "BEACONCRYPT_RPC_TIMEOUT": "20s", "DEBUG_LEVEL": "warning"}
 	provider := startE2EProcess(t, ctx, providerBinary, nil, providerEnv)
 	waitE2EProviderReady(t, ctx, brokerURL, provider, providerName)
 	containerEnv := e2eServerEnvironment(t, dsn, brokerURL)
@@ -319,16 +319,18 @@ func awaitPoseidonMatrixCallback(t *testing.T, ctx context.Context, db *sqlx.DB,
 	if cwd != agent.directory {
 		t.Fatalf("callback %s check-in directory=%q want=%q", agent.callbackUUID, cwd, agent.directory)
 	}
-	var callbacks, routes, bindings, sessions, nativeIdentities int
-	if err := db.QueryRow(`SELECT count(*),count(DISTINCT callback.agent_callback_id),count(DISTINCT b.id),count(DISTINCT b.session_ref),count(DISTINCT s.provider_json #>> ARRAY['sessions',b.session_ref,'key_id'])
+	// Each session is its own row; its reference names the peer's key ID.
+	var callbacks, routes, bindings, sessions, sessionRows int
+	if err := db.QueryRow(`SELECT count(*),count(DISTINCT callback.agent_callback_id),count(DISTINCT b.id),count(DISTINCT b.session_ref),count(DISTINCT s.state_id)
 		FROM callback JOIN crypto_provider_binding b ON b.id=callback.crypto_provider_binding_id
 		JOIN crypto_provider_state s ON s.provider_id=b.provider_id AND s.namespace=b.namespace AND s.state_id=b.state_id
-		WHERE callback.registered_payload_id=$1`, payloadID).Scan(&callbacks, &routes, &bindings, &sessions, &nativeIdentities); err != nil || callbacks != routes || callbacks != bindings || callbacks != sessions || callbacks != nativeIdentities {
-		t.Fatalf("real agents must have distinct callback/session/native identities: callbacks=%d routes=%d bindings=%d sessions=%d native=%d error=%v", callbacks, routes, bindings, sessions, nativeIdentities, err)
+		WHERE callback.registered_payload_id=$1`, payloadID).Scan(&callbacks, &routes, &bindings, &sessions, &sessionRows); err != nil || callbacks != routes || callbacks != bindings || callbacks != sessions || callbacks != sessionRows {
+		t.Fatalf("real agents must have distinct callback/session/native identities: callbacks=%d routes=%d bindings=%d sessions=%d rows=%d error=%v", callbacks, routes, bindings, sessions, sessionRows, err)
 	}
-	var binding, session, keyID string
-	if err := db.QueryRow(`SELECT b.id::text,b.session_ref,s.provider_json #>> ARRAY['sessions',b.session_ref,'key_id'] FROM callback JOIN crypto_provider_binding b ON b.id=callback.crypto_provider_binding_id JOIN crypto_provider_state s ON s.provider_id=b.provider_id AND s.namespace=b.namespace AND s.state_id=b.state_id WHERE callback.id=$1`, agent.callbackID).Scan(&binding, &session, &keyID); err != nil || binding == "" || session == "" || keyID == "" || keyID == "18446744073709551615" {
-		t.Fatalf("real matrix callback has no committed native session: binding=%q session=%q key_id=%q error=%v", binding, session, keyID, err)
+	var binding, session string
+	var revision int64
+	if err := db.QueryRow(`SELECT b.id::text,b.session_ref,s.revision FROM callback JOIN crypto_provider_binding b ON b.id=callback.crypto_provider_binding_id JOIN crypto_provider_state s ON s.provider_id=b.provider_id AND s.namespace=b.namespace AND s.state_id=b.state_id WHERE callback.id=$1`, agent.callbackID).Scan(&binding, &session, &revision); err != nil || binding == "" || !strings.HasPrefix(session, "peer:") || revision < 2 {
+		t.Fatalf("real matrix callback has no committed native session: binding=%q session=%q revision=%d error=%v", binding, session, revision, err)
 	}
 }
 

@@ -1,6 +1,6 @@
 # mythic-beaconcrypt
 
-An external Beaconcrypt cryptographic provider for Mythic 4.0 beta. Mythic owns transport, framing, application messages, callback routing, and the generic provider/storage APIs; this service implements the existing Beaconcrypt protocol and persists a separate server identity and session set for each Mythic campaign (operation) through Mythic's opaque storage API.
+An external Beaconcrypt cryptographic provider for Mythic 4.0 beta. Mythic owns transport, framing, application messages, callback routing, and the generic provider/storage APIs; this service implements the existing Beaconcrypt protocol and persists a separate server identity and one storage row per session for each Mythic operation through Mythic's opaque storage API.
 
 This repository follows the [ExampleContainers](https://github.com/MythicMeta/ExampleContainers) layout: `config.json` selects the installable service in `Payload_Type/mythic_beaconcrypt`. That directory contains the Go module, Dockerfile, native build scripts, and runtime code. It consumes Beaconcrypt without changing its protocol, Rust implementation, Go bindings, or proof tree, and has no dependency on the Mythic server module or direct PostgreSQL access.
 
@@ -14,7 +14,7 @@ For a new provider, start with the crypto-provider template proposed for Example
 | `internal/transport`, `internal/storage/client.go` | Generic SDK/AMQP integration and Mythic storage calls |
 | `internal/wire` | Mythic's versioned provider and storage message contracts |
 | `internal/provider` | Beaconcrypt settings and construction of the protocol engine |
-| `internal/engine`, `internal/native` | Beaconcrypt sessions, durable checkpoints/results, and native-library adapter |
+| `internal/engine`, `internal/native` | Beaconcrypt row storage over Mythic's storage API, request results, and the native-library adapter |
 | `scripts/build-native.sh`, `scripts/beaconcrypt-releases.txt` | Beaconcrypt's pinned release archives and link preparation |
 
 The copied production files are listed in [`template.json`](template.json), which records their SHA-256 digests and the exact template commit. CI checks that they still match after substituting this repository's Go module path. Provider-specific behavior belongs behind `internal/provider`, rather than in the copied transport or dispatch code. To check the scaffold locally, run:
@@ -29,16 +29,16 @@ When deliberately adopting a template update, first copy the changed scaffold wi
 
 ## Compatibility
 
-- Mythic's generic crypto-provider API v1 on `crypto-shim`, using plain JSON RPC and ordinary Mythic authorization-context headers.
+- Mythic's generic crypto-provider API v1 on `crypto-shim`, using plain JSON RPC and ordinary Mythic authorization-context headers, with the storage RPC's atomic multi-row `commit`. Earlier `crypto-shim` revisions with `create`/`acquire` storage are incompatible.
 - Mythic `crypto-shim` with request-scoped container identity. Storage uses Mythic's standard serial RPC dispatch. Earlier MAC-envelope revisions are incompatible with this wire format.
 - MythicContainer's [`Mythic-v4.0.0` branch](https://github.com/MythicMeta/MythicContainer/tree/Mythic-v4.0.0), reviewed at `a4c7e05f17b02e86820cc92ca425095bbe3b19be`; consuming-container wire version `v1.5.0`.
 - Beaconcrypt `v0.7.4`, Go module `github.com/0xd6cb6d73/beaconcrypt/go` at tag commit `89b717efccea8dd0da07b5a244e69ef5652a6b7d`, pinned in `go.mod` and the matching native archive.
 
-Beaconcrypt v0.7.4 moves the Go binding to the `/go` module path and adds a mandatory server ML-DSA-65 signature to registration responses. Registration uses CBOR wire version 3; data frames keep wire version 1. Snapshots use binary version 4, and the library rejects version 1–3 snapshots without migration. This provider uses the native CGO backend and verified Linux release archives.
+Beaconcrypt v0.7.4 moves the Go binding to the `/go` module path and adds a mandatory server ML-DSA-65 signature to registration responses. Registration uses CBOR wire version 3; data frames keep wire version 1. This provider uses the library's per-peer row storage (`RowServer`), whose rows use format version 2, with the native CGO backend and verified Linux release archives.
 
-Upgrading from v0.6.x is a clean break. A provider running v0.7.4 cannot restore campaign state written by v0.6.x: activation fails closed with an invalid-checkpoint or owner-metadata error, and no new identity is generated in its place. Existing v0.6.x agents cannot register with or talk to the new server identity. Retire old campaign state, then rebuild agents from freshly prepared profiles, whose build material now carries the server's ML-DSA-65 public key (see [Existing agent protocol](#existing-agent-protocol)).
+This release moves from one whole-server snapshot per operation to per-session rows, and is a clean break. It ignores the snapshot records that earlier releases wrote, and Beaconcrypt cannot import a snapshot into row storage, so each operation gets a new server identity on its next `prepare_profile`. Existing payloads and callbacks cannot register or talk to it: rebuild payloads from freshly prepared profiles and let their agents establish new sessions. The old records stay in Mythic's storage tables, unused; this API has no method to delete them. Upgrading from v0.6.x is a clean break for the same reason, and v0.6.x agents also lack the server's ML-DSA-65 public key that v0.7 build material carries (see [Existing agent protocol](#existing-agent-protocol)).
 
-Beaconcrypt v0.6.0 replaces Cap'n Proto transport serialization with deterministic CBOR. Upgrade the provider and rebuild Beaconcrypt agents together: v0.5.2 and v0.6.0 wire messages are incompatible. The native snapshot format is unchanged, but queued messages and retained replies can still contain the old wire format; drain outstanding exchanges before upgrading and reestablish old agents. Mythic continues to carry opaque provider bytes through the same API, framing, and storage schema. The integration defaults to the library's inclusive 32 MiB limit on complete encoded Beaconcrypt frames. Application data must leave room for authentication and CBOR framing; the native library rejects an oversized outgoing frame before advancing its ratchet.
+Beaconcrypt v0.6.0 replaces Cap'n Proto transport serialization with deterministic CBOR. Upgrade the provider and rebuild Beaconcrypt agents together: v0.5.2 and v0.6.0 wire messages are incompatible. Queued messages and retained replies can still contain the old wire format; drain outstanding exchanges before upgrading and reestablish old agents. The integration defaults to the library's inclusive 32 MiB limit on complete encoded Beaconcrypt frames. Application data must leave room for authentication and CBOR framing; the native library rejects an oversized outgoing frame before advancing its ratchet.
 
 The Go module pins MythicContainer `v1.7.0-rc5`, which resolves to the reviewed branch commit. The SDK does not yet have a crypto service registry or typed storage helpers. The provider registers custom context-aware SDK queues, starts them with `rabbitmq.Initialize` / `rabbitmq.StartServices`, and uses the SDK RPC API for sync and storage calls. The local adapter supplies the crypto messages and terminal failure handling around those APIs. The business RPC consumer uses bounded concurrent workers on the SDK-owned connection; lifecycle queues and outbound calls keep the SDK APIs. It does not modify or fork the SDK. `internal/wire` carries the versioned Mythic-owned contract types. Fixed AMQP, HTTP/2, and gRPC dependency versions override older transitive versions from the SDK.
 
@@ -90,9 +90,9 @@ GHCR package visibility is configured separately from repository visibility. Log
 
 ### Client integration tests
 
-`make test-integration` runs actual Mythic components from a separate checkout, together with this provider and real Beaconcrypt Go clients. Mythic initializes its complete schema and migrations in a temporary PostgreSQL database. Registration and encrypted agent traffic pass through its real HTTP `/agent_message` endpoint, including staging, callback creation, UUID/base64 framing, provider RPCs, and PostgreSQL-backed state/result storage. It also checks two campaigns with separate identities and state records, cross-campaign rejection, independent revisions, and restart recovery.
+`make test-integration` runs actual Mythic components from a separate checkout, together with this provider and real Beaconcrypt Go clients. Mythic initializes its complete schema and migrations in a temporary PostgreSQL database. Registration and encrypted agent traffic pass through its real HTTP `/agent_message` endpoint, including staging, callback creation, UUID/base64 framing, provider RPCs, and PostgreSQL-backed state/result storage. It also checks two operations with separate identities and session rows, cross-operation rejection, and restart recovery.
 
-The test checks four clients across two campaigns, authenticated staging and check-in, ordinary agent messages and replies, cached establishment retries, and continued communication after restarting the provider with the same live clients. It runs the production initializers, HTTP router, AMQP listeners, and PostgreSQL storage in the test process so ordinary process-local Mythic authorization contexts can be validated. The separate Poseidon integration suite uses the production Mythic server executable. The native client dependency is added only to a temporary test copy of Mythic; neither production module gains a dependency on the other.
+The test checks four clients across two operations, authenticated staging and check-in, ordinary agent messages and replies, cached establishment retries, and continued communication after restarting the provider with the same live clients. It runs the production initializers, HTTP router, AMQP listeners, and PostgreSQL storage in the test process so ordinary process-local Mythic authorization contexts can be validated. The separate Poseidon integration suite uses the production Mythic server executable. The native client dependency is added only to a temporary test copy of Mythic; neither production module gains a dependency on the other.
 
 Set these variables before running the target:
 
@@ -112,7 +112,7 @@ CRYPTO_PROVIDER_TEST_DSN='postgres://mythic_test:mythic-integration-only@127.0.0
 
 The target fails if source or service configuration is missing and disables Go's test cache. Temporary source, test module changes, processes, and databases are cleaned up. Original checkouts remain untouched. CI provisions PostgreSQL and RabbitMQ and runs this target in a dedicated step. CI checks out `0xd6cb6d73/Mythic` at `crypto-shim` and archives that checkout's exact `HEAD` commit. The branch must be published on our fork for GitHub to fetch it.
 
-`make test` runs unit/native tests. `make test-transport`, with a broker URL, separately checks SDK queue ownership, concurrent RPC dispatch, and lazy campaign lifecycle using a small test peer. The real Mythic client integration is `make test-integration`. No production credentials are required.
+`make test` runs unit/native tests. `make test-transport`, with a broker URL, separately checks SDK queue ownership, concurrent RPC dispatch, and lazy creation of an operation's identity using a small test peer. The real Mythic client integration is `make test-integration`. No production credentials are required.
 
 ### Poseidon acceptance tests
 
@@ -131,46 +131,31 @@ documented with the suites.
 
 ## Persistence with Beaconcrypt v0.7.4
 
-The Go `SnapshotStore` interface was evaluated against Mythic's durable
-storage contract. `Load` returns the trusted current snapshot;
-`CompareAndSwap` compares the complete expected lineage, generation, and digest,
-validates its successor, and durably commits the replacement before returning
-success. Creation commits generation zero; restoration commits an activation
-generation. Failed or uncertain CAS suppresses operation output and poisons that
-native owner. Snapshot digests identify bytes; storage remains responsible for
-integrity, provenance, coordination, and rollback protection.
+The provider uses Beaconcrypt's `RowServer`, which keeps one row per peer plus a few shared rows, and stores those rows in Mythic through the storage RPC (`load`, `commit`, `get_result`). Each message reads and writes only its own peer's row, so its storage cost does not grow with the number of sessions.
 
-This provider retains Beaconcrypt's documented checkpoint compatibility
-constructors, `NewServer` and `NewServerFromState`. They let the engine publish
-its snapshot, provider metadata, and exact immutable response together through
-one Mythic storage commit before releasing any result. Mythic's owner epoch and
-revision checks remain authoritative. Initial and restored snapshots are checked
-with the library's `ParseSnapshotHead` / `ValidateSnapshotSuccessor` helpers;
-restoration must produce the exact next activation generation.
+| Library operation | Rows read | Rows written |
+| --- | --- | --- |
+| Open or seal | the peer's row (about 820 bytes) | that row |
+| Rejected message | the peer's row, or none | nothing |
+| Registration, acceptance | the registration's replay marker (absent) | the marker |
+| Registration, completion | the allocator, the new peer's row (absent) | both |
+| Creating an operation's server | identity and allocator (absent) | both |
+| Opening it | identity | nothing |
 
-A direct caller-store adapter cannot preserve that transaction: its CAS runs
-before Beaconcrypt returns the generated ciphertext, plaintext, or registration
-response. Saving the snapshot in that callback and saving the response afterward
-would leave a crash interval with consumed ratchet state but no recoverable
-response or session mapping. Returning CAS success for an in-memory buffer while
-waiting for the outer commit would violate the durable-store contract. A pending
-operation journal could fence that interval but could not reconstruct lost
-output; it would weaken the existing result recovery guarantee. The production
-provider therefore does not wire a separate snapshot CAS into Mythic storage.
-Native caller-store tests exercise publication ordering and the durable callback
-contract using a fault-injected in-memory store, including owner fencing,
-rejection neutrality, restoration, and lost acknowledgements.
+A store adapter implements the library's `RowStore` over Mythic storage. `Load` calls `load` and records the row's revision, or that it was absent. `Store` buffers, and refuses a row the transaction did not read. `Commit` sends one Mythic `commit` that expects every row read at its recorded revision (or absent), writes the buffered rows, and saves the request's result. `Rollback` discards. A transaction that writes nothing and has no result sends nothing. Storage calls are authorized by the current request's context; the library's callbacks take no context, so the adapter is bound to the request for the duration of each server call.
 
-Typed native persistence failures stay unresolved, even if an exported checkpoint
-appears unchanged. The provider commits any exportable checkpoint and immutable
-failure together, releases no native output, and retires the handle. Ordinary
-rejected receives still leave the checkpoint unchanged and consume no durable
-request slot. The v0.6.0 binary version-2 snapshot format is unchanged from v0.5.2. Campaign isolation changes the provider's storage layout: old unscoped
-local-development payloads and callbacks must be rebuilt. No migration from the
-shared server record is provided. For campaign records, always restore the
-current trusted Mythic checkpoint rather than an older backup.
+Library keys are binary. Each becomes the state ID `bc/` followed by the key in unpadded base64url, which fits Mythic's 256-character state ID rules for keys up to 189 bytes; the longest library key, a replay marker, is 117 bytes. All rows are in the `BEACONCRYPT_NAMESPACE` storage namespace.
 
-## Configuration and campaign creation
+Each Mythic operation has its own server, opened on its first request and created on its first `prepare_profile`. Its lineage is SHA-256 over the namespace, `BEACONCRYPT_SERVER_KID` and the operation ID, so its rows are found again after a restart without any index record. Changing either setting starts new identities.
+
+Every request first calls `get_result` and returns a saved result for an identical earlier request, or `request_conflict` for a reused request ID with different input. Otherwise the native step runs inside the library's `Transaction` (`RegistrationTransaction` for `begin_session`) and its result is saved in the same Mythic commit as the rows it changed, so a result exists exactly when its state change does:
+
+- `open` and `seal` results are saved against the peer's row.
+- `begin_session` results are saved against the identity row, which exists before any registration.
+
+`begin_session` returns the new peer's row as the session's `state_id` and `peer:<key ID>` as its `session_ref`. Mythic stores both and sends them back on every `open` and `seal`; the provider keeps no per-operation session or profile record. `prepare_profile` returns the same material for every profile of an operation, so it stores nothing beyond the identity.
+
+## Configuration and operation creation
 
 Use a backend containing the generic provider migration and RPC handlers,
 including request-scoped container authorization. RPC bodies are ordinary JSON.
@@ -180,7 +165,7 @@ the registered provider and derives storage ownership from that identity.
 Provider-specific shared secrets and message MAC envelopes are not used.
 
 The request context exists only while the crypto request is in flight. Tokens
-are excluded from durable request digests, snapshots, and retained results. The
+are excluded from durable request digests, rows, and retained results. The
 provider does not retain operator credentials from container startup messages.
 
 Set `RABBITMQ_URL` to the Mythic AMQP URL, or supply `RABBITMQ_PASSWORD` with optional `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, and `RABBITMQ_VHOST`. Defaults match the container SDK: `mythic_rabbitmq:5672`, user `mythic_user`, vhost `mythic_vhost`. The pinned SDK only supports AMQP; AMQPS is rejected. Broker confidentiality therefore requires a protected network or an external secure tunnel. Avoid printing credential-bearing environment values.
@@ -192,12 +177,12 @@ export RABBITMQ_URL='<Mythic broker URL>'
 Payload_Type/mythic_beaconcrypt/.build/mythic-beaconcrypt
 ```
 
-The first authenticated `prepare_profile` request for a campaign creates its
-server identity and durable state. Later builds in the same campaign reuse that
-identity. Requests for existing profiles and sessions only restore established
-state; they cannot create a replacement identity when a record is missing.
-Startup and capability discovery do not create or acquire any campaign state.
-Keep the namespace and state-ID prefix stable across restarts.
+The first authenticated `prepare_profile` request for an operation creates its
+server identity. Later builds in the same operation reuse that identity.
+Registrations and messages only open an existing identity; they cannot create a
+replacement when it is missing. Startup and capability discovery read and write
+no state. Keep `BEACONCRYPT_NAMESPACE` and `BEACONCRYPT_SERVER_KID` stable across
+restarts: they select the operation's rows.
 
 For installation, run from the Mythic checkout:
 
@@ -216,13 +201,13 @@ Mythic and its storage RPC handlers must already be running. If using the option
 
 The image contains an empty `.env` beside its binary because SDK initialization requires that file. Provider-specific settings are read from the process environment; copying the repository's `.env.example` alone does not load them.
 
-The service needs one active replica per registered provider. It binds exclusive AMQP consumers before accepting campaign requests, so a duplicate process cannot displace campaign owners during startup. Broker loss or an uncertain SDK transport timeout ends the process; the Compose restart policy starts a fresh worker, which restores campaigns lazily as requests arrive. SDK retries can repeat an identical storage request after an uncertain publish; durable request digests and operation results provide reconciliation.
+The service needs one active replica per registered provider. It binds exclusive AMQP consumers before accepting requests, so a duplicate process cannot take requests during startup. Broker loss or an uncertain SDK transport timeout ends the process; the Compose restart policy starts a fresh worker, which opens each operation's server as requests arrive. SDK retries can repeat an identical storage request after an uncertain publish; durable request digests and operation results provide reconciliation.
 
 Select `provider:beaconcrypt:Native` or `provider:beaconcrypt:WASM` in a Mythic
 crypto parameter to choose the agent's native or embedded WASM backend. The
 worker advertises both names and retains `provider:beaconcrypt:beaconcrypt` for
 existing profiles and callbacks. All three names use the same server engine,
-campaign identity, durable state and Beaconcrypt wire protocol; the worker does
+operation identity, session rows and Beaconcrypt wire protocol; the worker does
 not switch its own execution backend. A retry must retain the original scheme
 name because the exact request, including that name, is part of its immutable
 idempotency digest. A custom `BEACONCRYPT_PROVIDER_NAME` changes the middle component and must match the registered consuming-service name. Payload builders and agents must support this qualified provider selection.
@@ -237,7 +222,7 @@ Profile preparation returns JSON build material as opaque `agent_config` bytes, 
 
 Version 2 adds `server_mldsa_public_key`, the 1,952-byte key that Beaconcrypt v0.7 beacons pin to authenticate the registration response; pass both keys to `NewBeacon`. Version 1 material, from v0.6.x providers, lacks this key and cannot be used with v0.7.
 
-The same JSON is returned in the optional `enc_key`/`dec_key` compatibility fields for builders that already consume the historical material shape. No private identity or ratchet checkpoint is included.
+The material contains no private identity or ratchet state. Builders read it from `provider_config`; the builder's `enc_key` and `dec_key` fields are null.
 
 The initial body is the historical plaintext staging request, inside Mythic's existing payload UUID/base64 framing:
 
@@ -245,47 +230,35 @@ The initial body is the historical plaintext staging request, inside Mythic's ex
 {"action":"staging","session_id":"<client correlation>","data":"<base64 GenerateRegistration bytes>"}
 ```
 
-The provider calls `RegisterBeacon` with authenticated initial JSON containing `action: staging`, `status: success`, the supplied next UUID, and the exact session ID. Its outer reply contains `action`, `uuid`, `session_id`, and base64 registration `data`. Clients must validate the authenticated initial message before adopting the new UUID. Subsequent check-in/callback bodies use the same live Beaconcrypt client session; Mythic keeps its normal application messages and UUID transition.
+The provider accepts the registration and completes it with authenticated initial JSON containing `action: staging`, `status: success`, the supplied next UUID, and the exact session ID. Its outer reply contains `action`, `uuid`, `session_id`, and base64 registration `data`. Clients must validate the authenticated initial message before adopting the new UUID. Subsequent check-in/callback bodies use the same live Beaconcrypt client session; Mythic keeps its normal application messages and UUID transition.
 
-Before native decryption, a bounded deterministic CBOR parser checks that the advertised sender matches the routed session. Native authentication remains authoritative, and the returned authenticated sender is checked again. The service uses only `EncryptAndUpdate` and `DecryptAndUpdate` for server traffic and discards their non-restorable observational state strings.
+Before native decryption, a bounded deterministic CBOR parser checks that the advertised sender matches the routed session. Native authentication remains authoritative, and the returned authenticated sender is checked again.
 
 ## Persistence and failure behavior
 
-Each Mythic campaign (`operation_scope_id`) has its own Beaconcrypt server
-identity, native handle, mutex, and durable record. Its key is
-`(BEACONCRYPT_NAMESPACE, <BEACONCRYPT_STATE_ID>/campaign/<operation ID>)`.
-`BEACONCRYPT_STATE_ID` is a prefix, defaulting to `server`. Authenticated Mythic operation
-scope selects the owner; a request cannot select another campaign by supplying
-its namespace, state ID, profile reference, or session reference.
+Requests within one operation are serialized; different operations have separate servers, rows and locks, and the provider's bounded concurrent consumer can serve them in parallel. Mythic's storage RPC consumer keeps its standard serial dispatch, so a slow storage request can delay storage requests of other operations.
 
-Each campaign record contains its whole native server checkpoint in `state_blob`,
-with that campaign's profiles, sessions, revocations, and retained-request metadata
-in `provider_json`. A campaign's callbacks share its snapshot and serialize under
-its mutex. Different campaigns have independent state revisions, admission
-budgets, and locks; no router lock covers native work or storage RPCs. The
-provider's bounded concurrent business consumer can handle different campaigns
-concurrently, while Mythic's generic storage RPC consumer keeps its standard
-serial dispatch. A blocked storage request can delay storage requests from other
-campaigns; independent state ownership does not guarantee independent storage
-latency. The existing Mythic schema and crypto-provider contract are sufficient.
+An authenticated request cannot reach another operation's rows. A session's `state_id` must name the row the native step actually reads: a state ID of another session, or of another operation's lineage, is refused and nothing is committed. A saved result is returned only for a request with the same digest, which covers the operation, so one operation never receives another's result.
 
-For each native operation the provider still saves the whole campaign snapshot;
-it does not persist per-callback deltas. The ownership check currently reads the
-whole campaign row. A campaign mutex covers native work, export, and conditional
-state/result commit. No ciphertext or plaintext is released before its matching
-commit is authoritative. Replay returns the stored business result with the
-current transient authorization context.
+No ciphertext or plaintext is released before the commit that records it. Commit outcomes:
 
-Restoration acquires an owner epoch, restores the native checkpoint, and immediately saves its newly activated export before serving requests. A stale writer discards its live state and cannot automatically steal ownership back. Lost commit replies are reconciled through immutable storage results; unresolved persistence never authorizes speculative native output.
+- **Applied.** The saved result is returned. Replays return it with the current transient authorization context.
+- **A saved result already exists** for the request ID and digest, for example from a duplicate retry. The commit changes nothing and the saved result is returned.
+- **An expectation failed**: another writer changed the session's row. Nothing was applied; the step runs again from a fresh read, up to three times, then fails as `unresolved`.
+- **Uncertain**, such as a lost acknowledgement. The provider reconciles through `get_result` and returns the saved result if the commit applied; otherwise the request fails as `unresolved`, and Mythic's retry of the same request runs it once. A delayed duplicate of the first commit cannot apply twice, because Mythic checks the saved result before the expectations.
 
-Native errors are handled conservatively. An unchanged pre/post checkpoint can establish an effect-free rejection; typed native persistence failures remain unresolved even when those bytes match. Live handles are retired after native failures, and checkpoint/export failures never release output.
+A native step whose commit fails leaves nothing durable: the library releases no output and the next request reads the stored row again. Earlier releases recorded a failure fence on a session after an unresolved native failure; with row storage there is no such state, and the fence has been removed.
 
-For an unresolved native receive or send failure whose checkpoint can be saved, the provider records the failed request ID on that session inside its opaque `provider_json`, atomically with the native checkpoint and failed-operation result. Fresh receive/send requests on that session require reestablishment. Replaying the original failed request, looking up its result, and revoking the session remain available; other sessions in the campaign continue normally. Mythic does not interpret or maintain this Beaconcrypt-specific session fence.
+A rejection that changes nothing, such as a replayed or corrupted frame, an unknown peer, or an oversized message, is returned without a commit. A seal that consumes a key without producing a usable message is saved as a `rejected` failure together with its state change, and the session continues.
 
-A lost AMQP response or a successful commit's lost acknowledgement does not create this fence. The native checkpoint and exact operation result are committed together, so retrying the same request ID recovers the stored result. A failure before an authoritative checkpoint commit releases no output and retires the handle before restoration. Revocation is a durable service tombstone and cannot erase peer secrets from a native checkpoint because the current public library has no removal API.
+Registration commits twice: acceptance writes the replay marker, then completion writes the allocator and the new peer's row with the result. A registration interrupted between the two, or whose completion fails, leaves its marker. Its retry, under the same or a new request ID, is refused with the definite `rejected` failure `registration_refused`, and writes nothing; the agent must register again with a fresh registration. When the provider knows acceptance committed but completion did not, it returns `registration_failed`, also `rejected`, without waiting for a retry.
 
-The initial implementation retains accepted-operation results and tombstones without pruning them. The advertised retention is a minimum, not a deletion deadline. Configurable per-campaign admission limits default to 32 MiB per message, 1,000 profiles, 1,000 sessions, and 5,000 retained requests. `BEACONCRYPT_MAX_MESSAGE_BYTES` can lower the message admission limit, but cannot exceed 32 MiB. This is a complete encoded-frame bound, not a 32 MiB application-plaintext allowance: authentication, CBOR framing, and any Mythic task or P2P envelopes also consume space. Durable results allow 64 MiB for JSON/base64 encoding of a maximum-size frame; the 16 MiB checkpoint and 1 MiB metadata limits also apply. Normal admission reserves journal and metadata capacity for each session's first revocation and metadata capacity for its native-failure fence. Retrying that original revocation returns its immutable success; a fresh request ID for an already revoked session is rejected without journal growth. Capacity is rejected before more work where possible. Automatic expiry/compaction and sustained-load sizing remain follow-up work. Requests rejected before native work, or whose native failure yields an identical checkpoint, do not consume retained-operation slots. Some native registration failures advance snapshot bookkeeping; these remain unresolved and retained conservatively. Structural registration preflight rejects malformed frames before native work, while cryptographic validation stays in Beaconcrypt.
+Request idempotency comes from Mythic's storage result journal. Mythic enforces retention: it deletes saved results once they are older than the advertised `result_retention_seconds` (default 86,400, set with `BEACONCRYPT_RESULT_RETENTION_SECONDS`). A request whose result has been deleted is new input. Replayed ciphertext is then refused by the ratchet and a replayed registration by its replay marker, both without a commit; a repeated seal produces a fresh record.
 
-Other optional settings are `BEACONCRYPT_NAMESPACE`, `BEACONCRYPT_STATE_ID`, `BEACONCRYPT_SERVER_KID`, `BEACONCRYPT_RPC_TIMEOUT` (1–30 seconds), `BEACONCRYPT_MAX_MESSAGE_BYTES`, `BEACONCRYPT_MAX_PROFILES`, `BEACONCRYPT_MAX_SESSIONS`, `BEACONCRYPT_MAX_REQUESTS`, and `BEACONCRYPT_RESULT_RETENTION_SECONDS`.
+`BEACONCRYPT_MAX_SESSIONS` limits the sessions of each operation, as a guard against registration floods; it is unlimited by default. Nothing reclaims a session. A registration over the limit is refused with `capacity` after its acceptance, so it consumes its replay marker but creates no peer row. The provider then refuses later registrations for that operation before acceptance, until it restarts.
 
-The end-to-end matrix covers delegated TCP P2P sessions through polling HTTP egress, with AESPSK or Beaconcrypt independently on either hop. Provider operation results and incoming provider-session exchanges retain their retry handling. AESPSK egress uses Mythic's existing delivery semantics; a lost enclosing reply can lose delegated task delivery. Push processing, delegated task collection, and transport queues use upstream Mythic behavior; the current matrix does not verify push transports. The provider's protocol and native library are unchanged. An old database plus its old revision/fence values cannot prove freshness; historical restores require a deliberate identity/session recovery procedure rather than ordinary restart under old session references.
+The message limit is fixed at 32 MiB and advertised as `max_message_bytes`. It is a complete encoded-frame bound, not a 32 MiB application-plaintext allowance: authentication, CBOR framing, and any Mythic task or P2P envelopes also consume space. Durable results allow 64 MiB for JSON/base64 encoding of a maximum-size frame. Structural registration preflight rejects malformed frames before the native acceptance step, which therefore writes no marker; cryptographic validation stays in Beaconcrypt.
+
+Other optional settings are `BEACONCRYPT_NAMESPACE`, `BEACONCRYPT_SERVER_KID`, and `BEACONCRYPT_RPC_TIMEOUT` (1–30 seconds). `BEACONCRYPT_MAX_PROFILES`, `BEACONCRYPT_STATE_ID`, `BEACONCRYPT_MAX_MESSAGE_BYTES` and `BEACONCRYPT_MAX_REQUESTS` have been removed and are ignored if set.
+
+The end-to-end matrix covers delegated TCP P2P sessions through polling HTTP egress, with AESPSK or Beaconcrypt independently on either hop. Provider operation results and incoming provider-session exchanges retain their retry handling. AESPSK egress uses Mythic's existing delivery semantics; a lost enclosing reply can lose delegated task delivery. Push processing, delegated task collection, and transport queues use upstream Mythic behavior; the current matrix does not verify push transports. The provider's protocol and native library are unchanged. Restoring an older copy of Mythic's database rolls session rows back; Beaconcrypt cannot detect that, so a restored database requires a deliberate identity and session recovery procedure rather than an ordinary restart under old session references.

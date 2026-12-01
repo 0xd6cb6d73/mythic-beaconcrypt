@@ -15,13 +15,16 @@ import (
 
 const Route = "mythic_rpc_crypto_provider_storage"
 
+// Store is Mythic's storage RPC: load one row, commit an atomic multi-row
+// change with an optional result, and look up a saved result.
 type Store interface {
 	Load(context.Context, wire.StateKey) (wire.StoredState, error)
-	Create(context.Context, wire.CreateStateRequest) (wire.StoredState, error)
-	Acquire(context.Context, wire.AcquireStateRequest) (wire.StoredState, error)
-	Commit(context.Context, wire.CommitStateRequest) (wire.CommitResult, error)
+	Commit(context.Context, wire.CommitRequest) (wire.CommitResult, error)
 	LookupResult(context.Context, wire.LookupResultRequest) (wire.OperationResult, error)
 }
+
+// ErrUnauthorized marks Mythic's refusal of the request's authorization context.
+var ErrUnauthorized = errors.New("crypto storage authorization refused")
 
 type Client struct {
 	caller transport.Caller
@@ -47,15 +50,15 @@ type request struct {
 }
 
 type response struct {
-	APIVersion   int             `json:"api_version"`
-	RequestID    string          `json:"request_id"`
-	ProviderName string          `json:"provider_name"`
-	Success      bool            `json:"success"`
-	Result       json.RawMessage `json:"result,omitempty"`
-	Error        *wire.Failure   `json:"error,omitempty"`
+	APIVersion   int                  `json:"api_version"`
+	RequestID    string               `json:"request_id"`
+	ProviderName string               `json:"provider_name"`
+	Success      bool                 `json:"success"`
+	Result       json.RawMessage      `json:"result,omitempty"`
+	Error        *wire.StorageFailure `json:"error,omitempty"`
 }
 
-// Call invokes the SDK with a fresh RPC request ID and the caller's transient
+// call invokes the SDK with a fresh RPC request ID and the caller's transient
 // Mythic authorization context. Publish retries use the same JSON bytes; the
 // SDK does not retry a response timeout. The immutable commit/get_result input
 // ID is independent of this ID. Mismatched, malformed, or lost replies remain
@@ -99,19 +102,22 @@ func (c *Client) call(ctx context.Context, method string, input, output any) err
 	return nil
 }
 
-func storageError(failure *wire.Failure) error {
+func storageError(failure *wire.StorageFailure) error {
 	var sentinel error
 	switch failure.Code {
 	case "invalid_input":
 		sentinel = wire.ErrInvalidInput
 	case "not_found":
 		sentinel = wire.ErrNotFound
-	case "already_exists":
-		sentinel = wire.ErrAlreadyExists
-	case "stale_writer":
-		sentinel = wire.ErrStaleWriter
+	case "precondition_failed":
+		if failure.StateID == "" {
+			return errors.New("crypto storage precondition failure names no row")
+		}
+		return &wire.PreconditionError{StateID: failure.StateID}
 	case "request_conflict":
 		sentinel = wire.ErrRequestConflict
+	case "unauthorized":
+		sentinel = ErrUnauthorized
 	}
 	if sentinel != nil {
 		return fmt.Errorf("%w: %s", sentinel, failure.Message)
@@ -121,55 +127,73 @@ func storageError(failure *wire.Failure) error {
 
 func (c *Client) Load(ctx context.Context, input wire.StateKey) (wire.StoredState, error) {
 	var output wire.StoredState
+	if err := input.Validate(); err != nil {
+		return output, err
+	}
 	err := c.call(ctx, "load", input, &output)
-	if err == nil {
-		err = validateState(input, output)
+	if err == nil && (output.StateKey != input || output.Revision < 1 || len(output.StateBlob) > wire.MaxStateBlobBytes ||
+		len(output.ProviderJSON) > wire.MaxProviderJSONBytes || !json.Valid(output.ProviderJSON)) {
+		err = errors.New("invalid crypto storage state")
 	}
 	return output, err
 }
 
-func (c *Client) Create(ctx context.Context, input wire.CreateStateRequest) (wire.StoredState, error) {
-	var output wire.StoredState
-	err := c.call(ctx, "create", input, &output)
-	if err == nil {
-		err = validateState(input.StateKey, output)
+// Commit validates the request before sending it, so an invalid request is a
+// definite failure, and checks that a reply matches the request it answers.
+func (c *Client) Commit(ctx context.Context, input wire.CommitRequest) (wire.CommitResult, error) {
+	var output wire.CommitResult
+	if err := input.Validate(); err != nil {
+		return output, err
 	}
-	return output, err
+	if err := c.call(ctx, "commit", input, &output); err != nil {
+		return output, err
+	}
+	if err := ValidateCommitResult(input, output); err != nil {
+		return wire.CommitResult{}, err
+	}
+	return output, nil
 }
 
-func (c *Client) Acquire(ctx context.Context, input wire.AcquireStateRequest) (wire.StoredState, error) {
-	var output wire.StoredState
-	err := c.call(ctx, "acquire", input, &output)
-	if err == nil {
-		err = validateState(input.StateKey, output)
-		if err == nil && output.OwnerEpoch != input.ExpectedOwnerEpoch+1 {
-			err = errors.New("invalid crypto storage owner epoch")
+// ValidateCommitResult checks that a commit reply can answer its request: a
+// result exactly when one was sent, and for an applied commit one revision per
+// write that follows each expectation.
+func ValidateCommitResult(input wire.CommitRequest, output wire.CommitResult) error {
+	invalid := errors.New("invalid crypto storage commit result")
+	if (input.Result != nil) != (len(output.Result) != 0) || len(output.Result) > wire.MaxResultBytes || len(output.Result) != 0 && !json.Valid(output.Result) {
+		return invalid
+	}
+	if output.Cached {
+		if input.Result == nil || len(output.Revisions) != 0 {
+			return invalid
+		}
+		return nil
+	}
+	if len(output.Revisions) != len(input.Writes) {
+		return invalid
+	}
+	expected := make(map[string]wire.Expectation, len(input.Expect))
+	for _, e := range input.Expect {
+		expected[e.StateID] = e
+	}
+	for i, revision := range output.Revisions {
+		if revision.StateID != input.Writes[i].StateID || revision.Revision < 1 {
+			return invalid
+		}
+		if e, ok := expected[revision.StateID]; ok && (e.Absent && revision.Revision != 1 || !e.Absent && revision.Revision != e.Revision+1) {
+			return invalid
 		}
 	}
-	return output, err
-}
-
-func (c *Client) Commit(ctx context.Context, input wire.CommitStateRequest) (wire.CommitResult, error) {
-	var output wire.CommitResult
-	err := c.call(ctx, "commit", input, &output)
-	if err == nil && (output.Revision < 1 || len(output.Result) == 0 || len(output.Result) > wire.MaxResultBytes || !json.Valid(output.Result) || (!output.Cached && output.Revision != input.ExpectedRevision+1)) {
-		err = errors.New("invalid crypto storage commit result")
-	}
-	return output, err
+	return nil
 }
 
 func (c *Client) LookupResult(ctx context.Context, input wire.LookupResultRequest) (wire.OperationResult, error) {
 	var output wire.OperationResult
+	if err := input.Validate(); err != nil {
+		return output, err
+	}
 	err := c.call(ctx, "get_result", input, &output)
 	if err == nil && (output.StateKey != input.StateKey || output.RequestID != input.RequestID || output.InputDigest != input.InputDigest || output.Revision < 1 || len(output.Result) == 0 || len(output.Result) > wire.MaxResultBytes || !json.Valid(output.Result)) {
 		err = errors.New("mismatched crypto storage operation result")
 	}
 	return output, err
-}
-
-func validateState(key wire.StateKey, state wire.StoredState) error {
-	if state.StateKey != key || state.Revision < 0 || state.OwnerEpoch < 0 || len(state.StateBlob) > wire.MaxStateBlobBytes || len(state.ProviderJSON) > wire.MaxProviderJSONBytes || !json.Valid(state.ProviderJSON) {
-		return errors.New("invalid crypto storage state")
-	}
-	return nil
 }

@@ -30,7 +30,7 @@ func TestHandlerRejectsMalformedOrMissingAuthorizationBeforeProcessing(t *testin
 	for _, name := range []string{"malformed JSON", "missing header", "missing request context", "mismatched context"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := sdk.NewContextWithAuthToken(context.Background(), "mctx_current-attempt")
-			request := wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 17, Method: wire.Describe, AuthContext: "mctx_current-attempt"}
+			request := wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 17, Method: wire.PrepareProfile, Scheme: "example", AuthContext: "mctx_current-attempt"}
 			switch name {
 			case "missing header":
 				ctx = context.Background()
@@ -65,7 +65,7 @@ func TestHandlerRejectsMalformedOrMissingAuthorizationBeforeProcessing(t *testin
 func TestHandlerPreservesRequestScopeAndAuthorization(t *testing.T) {
 	for _, success := range []bool{true, false} {
 		t.Run(map[bool]string{true: "success", false: "failure"}[success], func(t *testing.T) {
-			request := wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 17, Method: wire.Describe, AuthContext: "mctx_transient-attempt"}
+			request := wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 17, Method: wire.PrepareProfile, Scheme: "example", AuthContext: "mctx_transient-attempt"}
 			payload, err := json.Marshal(request)
 			if err != nil {
 				t.Fatal(err)
@@ -85,7 +85,7 @@ func TestHandlerPreservesRequestScopeAndAuthorization(t *testing.T) {
 				}
 				response := wire.Response{APIVersion: wire.APIVersion, RequestID: got.RequestID, OperationScopeID: got.OperationScopeID, AuthContext: got.AuthContext, Success: success}
 				if success {
-					response.ProviderJSON = json.RawMessage(`{"provider":"example"}`)
+					response.ProfileRef, response.ProviderJSON = "profile", json.RawMessage(`{"provider":"example"}`)
 				} else {
 					response.Error = &wire.Failure{Code: "invalid_input", Message: "request rejected", Outcome: wire.OutcomeRejected}
 				}
