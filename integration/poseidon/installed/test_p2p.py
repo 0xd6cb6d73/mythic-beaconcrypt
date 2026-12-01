@@ -18,8 +18,9 @@ import subprocess
 import sys
 import tempfile
 
-from test_poseidon import (Mythic, advertised_build_parameters, await_result,
-                           beaconcrypt_alias, beaconcrypt_selection, read_env, write_report)
+from test_poseidon import (BEACONCRYPT_SCHEME, BEACONCRYPT_SELECTION, Mythic,
+                           advertised_build_parameters, await_result, beaconcrypt_backend,
+                           read_env, verify_beaconcrypt_backend, write_report)
 from payload_sizes import parse_payload_size
 from payload_workload import (payload_environment, run_payload_workload,
                               verify_payload_results)
@@ -28,7 +29,7 @@ from payload_workload import (payload_environment, run_payload_workload,
 CRYPTO_SELECTIONS = {
     "none": "none",
     "aes256_hmac": "aes256_hmac",
-    "beaconcrypt": "provider:beaconcrypt:Native",
+    "beaconcrypt": BEACONCRYPT_SELECTION,
 }
 ARCHITECTURES = {
     "amd64": {"build_parameter": "AMD_x64", "elf_machine": 62},
@@ -71,26 +72,24 @@ def verify_elf_architecture(artifact, architecture):
         raise RuntimeError(f"Payload ELF machine {machine} does not match requested {architecture}")
 
 
-def crypto_selection(mode, backend="native"):
+def crypto_selection(mode):
     try:
-        selected = CRYPTO_SELECTIONS[mode]
+        return CRYPTO_SELECTIONS[mode]
     except KeyError:
         raise ValueError(f"Unsupported crypto mode: {mode}") from None
-    return beaconcrypt_selection(backend) if mode == "beaconcrypt" else selected
 
 
-def callback_crypto(mode, backend="native"):
-    crypto_selection(mode, backend)
-    return beaconcrypt_alias(backend) if mode == "beaconcrypt" else mode
+def callback_crypto(mode):
+    """The crypto type Mythic records for a callback using this mode."""
+    crypto_selection(mode)
+    return BEACONCRYPT_SCHEME if mode == "beaconcrypt" else mode
 
 
 def profile_beaconcrypt_backend(args, profile):
     if profile not in ("http", "tcp"):
         raise ValueError("Backend selection requires an http or tcp profile")
     override = args.egress_beaconcrypt_backend if profile == "http" else args.p2p_beaconcrypt_backend
-    backend = override or args.beaconcrypt_backend
-    beaconcrypt_alias(backend)
-    return backend
+    return beaconcrypt_backend(override or args.beaconcrypt_backend)
 
 
 def matrix_cases(p2p_agents, mixed_children=False, cross_backend_only=False):
@@ -207,7 +206,7 @@ def callback_for(client, agent):
            "cwd": str(agent["directory"])})["callback"]
     if not rows:
         return None
-    if len(rows) != 1 or rows[0]["crypto_type"] != callback_crypto(agent["crypto"], agent.get("beaconcrypt_backend", "native")):
+    if len(rows) != 1 or rows[0]["crypto_type"] != callback_crypto(agent["crypto"]):
         raise RuntimeError("Callback identity or selected cryptography does not match " + agent["role"])
     if rows[0]["architecture"] != agent["architecture"]:
         raise RuntimeError("Callback architecture does not match " + agent["role"])
@@ -242,8 +241,8 @@ def run_case(client, work, egress, children, messages, payload_size=0, payload_t
     report = {"status": "fail", "egress_crypto": egress["crypto"],
               "egress_beaconcrypt_backend": egress.get("beaconcrypt_backend", "native") if egress["crypto"] == "beaconcrypt" else None,
               "p2p_beaconcrypt_backends": [child.get("beaconcrypt_backend", "native") if child["crypto"] == "beaconcrypt" else None for child in children],
-              "egress_crypto_alias": callback_crypto(egress["crypto"], egress.get("beaconcrypt_backend", "native")),
-              "p2p_crypto_aliases": [callback_crypto(child["crypto"], child.get("beaconcrypt_backend", "native")) for child in children],
+              "egress_callback_crypto": callback_crypto(egress["crypto"]),
+              "p2p_callback_cryptos": [callback_crypto(child["crypto"]) for child in children],
               "p2p_crypto": "mixed" if mixed else child_cryptos[0],
               "p2p_cryptos": child_cryptos, "mixed_children": mixed,
               "egress_architecture": egress["architecture"],
@@ -283,7 +282,7 @@ def run_case(client, work, egress, children, messages, payload_size=0, payload_t
         report["agents"] = [{"role": agent["role"], "directory": str(agent["directory"]),
             "crypto": agent["crypto"], "architecture": agent["architecture"],
             "beaconcrypt_backend": agent["beaconcrypt_backend"] if agent["crypto"] == "beaconcrypt" else None,
-            "crypto_alias": callback_crypto(agent["crypto"], agent["beaconcrypt_backend"]),
+            "callback_crypto": callback_crypto(agent["crypto"]),
             "command": agent["payload"]["command"],
             "pid": agent["process"].pid, "payload_uuid": agent["payload"]["uuid"],
             "callback": agent["callback"]} for agent in agents]
@@ -424,11 +423,8 @@ def main():
     print("Evidence directory: " + str(work), flush=True)
     report = {"status": "fail", "mythic": args.url, "crypto_modes": list(CRYPTO_SELECTIONS),
               "beaconcrypt_backend": args.beaconcrypt_backend,
-              "beaconcrypt_alias": beaconcrypt_alias(args.beaconcrypt_backend),
               "egress_beaconcrypt_backend": profile_beaconcrypt_backend(args, "http"),
               "p2p_beaconcrypt_backend": profile_beaconcrypt_backend(args, "tcp"),
-              "egress_beaconcrypt_alias": beaconcrypt_alias(profile_beaconcrypt_backend(args, "http")),
-              "p2p_beaconcrypt_alias": beaconcrypt_alias(profile_beaconcrypt_backend(args, "tcp")),
               "cross_backend_only": args.cross_backend_only,
               "mixed_children": args.mixed_children, "host_architecture": host,
               "egress_architecture": args.egress_architecture,
@@ -468,7 +464,7 @@ def main():
             commands = ["pwd", "exit"] + (["link_tcp"] if profile == "http" else [])
             if args.payload_sizes:
                 commands += ["setenv", "getenv"]
-            parameters = {"AESPSK": crypto_selection(crypto, backend),
+            parameters = {"AESPSK": crypto_selection(crypto),
                 "encrypted_exchange_check": False,
                 "killdate": (datetime.date.today() + datetime.timedelta(days=2)).isoformat()}
             if profile == "http":
@@ -484,7 +480,8 @@ def main():
                     "architecture": ARCHITECTURES[architecture]["build_parameter"],
                     "mode": "default", "garble": False, "debug": False,
                     "static": False, "proxy_bypass": True, "egress_order": [profile],
-                    "egress_failover": "failover", "failover_threshold": 10}),
+                    "egress_failover": "failover", "failover_threshold": 10},
+                    backend if crypto == "beaconcrypt" else None),
                 "c2_profiles": [{"c2_profile": profile, "c2_profile_parameters": parameters}]}
             write_report(directory / "payload-config.json", configuration)
             submitted = client.request("/createpayload_webhook", {"input": {"payloadDefinition": json.dumps(configuration)}})
@@ -498,13 +495,15 @@ def main():
             payload = await_result(name + " payload build", built, 600)
             artifact = client.request("/direct/download/" + payload["uuid"], binary=True)
             verify_elf_architecture(artifact, architecture)
+            if crypto == "beaconcrypt":
+                verify_beaconcrypt_backend(artifact, backend)
             binary = directory / "poseidon"
             binary.write_bytes(artifact)
             binary.chmod(0o700)
             command = prefixes[architecture] + [str(binary)]
             write_report(directory / "build.json", dict(payload, architecture=architecture,
                          command=command, sha256=hashlib.sha256(artifact).hexdigest(),
-                         crypto_alias=callback_crypto(crypto, backend),
+                         callback_crypto=callback_crypto(crypto),
                          beaconcrypt_backend=backend if crypto == "beaconcrypt" else None))
             result = dict(payload, binary=binary, crypto=crypto, architecture=architecture,
                           beaconcrypt_backend=backend,

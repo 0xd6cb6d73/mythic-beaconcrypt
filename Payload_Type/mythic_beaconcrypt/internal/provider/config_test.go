@@ -85,15 +85,15 @@ func TestLoadConfigOwnsBeaconcryptMetadataAndLimits(t *testing.T) {
 	if config.Service.Name != "custom-beaconcrypt" || config.Service.RPCTimeout != 3*time.Second || config.Service.Version != Version || config.Service.Description != "Beaconcrypt cryptographic provider" || config.Engine.ServerKID != ^uint64(0) || config.Engine.Namespace != "custom_namespace" || config.Engine.ResultRetentionSeconds != 3600 {
 		t.Fatalf("Beaconcrypt configuration changed: %#v", config)
 	}
-	expected := wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"beaconcrypt", "Native", "WASM"}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: 32 << 20, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
+	expected := wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"beaconcrypt"}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: 32 << 20, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
 	if !reflect.DeepEqual(config.Service.Capabilities, expected) {
 		t.Fatalf("runtime capabilities differ from protocol configuration: %#v", config.Service.Capabilities)
 	}
 }
 
-// The message limit is Beaconcrypt's complete frame bound. Settings removed in
-// this release are ignored if an old environment still sets them.
-func TestLoadConfigFixesMessageLimitAndIgnoresRemovedSettings(t *testing.T) {
+// The message limit is Beaconcrypt's complete frame bound and no setting
+// changes it. BEACONCRYPT_ variables that are not settings are ignored.
+func TestLoadConfigFixesMessageLimitAndIgnoresUnknownSettings(t *testing.T) {
 	configEnvironment(t)
 	t.Setenv("BEACONCRYPT_MAX_MESSAGE_BYTES", "8192")
 	t.Setenv("BEACONCRYPT_MAX_REQUESTS", "3")

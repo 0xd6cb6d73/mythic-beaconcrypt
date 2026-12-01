@@ -17,14 +17,14 @@ import (
 )
 
 const (
-	// Scheme preserves existing profiles and callbacks. The aliases select the
-	// client implementation while using the same Beaconcrypt server protocol.
-	Scheme       = "beaconcrypt"
-	SchemeNative = "Native"
-	SchemeWASM   = "WASM"
+	// Scheme names the Beaconcrypt server protocol. Clients choose their own
+	// implementation (for example native or WASM) without a provider change.
+	Scheme = "beaconcrypt"
 	// MaxProviderMessageBytes matches Beaconcrypt's complete encoded-frame bound.
-	// It is fixed and advertised as max_message_bytes. Plaintext must also leave
-	// room for the protocol's authentication and CBOR framing; the native library
+	// It is advertised as max_message_bytes. It is fixed rather than
+	// configurable: clients enforce the same library constant before encrypting
+	// and cannot learn a lower deployment limit. Plaintext must also leave room
+	// for the protocol's authentication and CBOR framing; the native library
 	// enforces that bound before changing a ratchet.
 	MaxProviderMessageBytes = 32 << 20
 
@@ -42,16 +42,9 @@ var errRejected = errors.New("request refused inside the transaction")
 var errNotProvisioned = errors.New("operation has no server identity")
 
 // SupportedSchemes returns independently owned capability names.
-func SupportedSchemes() []string { return []string{Scheme, SchemeNative, SchemeWASM} }
+func SupportedSchemes() []string { return []string{Scheme} }
 
-func isBeaconcryptScheme(scheme string) bool {
-	switch scheme {
-	case Scheme, SchemeNative, SchemeWASM:
-		return true
-	default:
-		return false
-	}
-}
+func isBeaconcryptScheme(scheme string) bool { return scheme == Scheme }
 
 // Engine serves every Mythic operation from its own Beaconcrypt row server.
 // An operation's rows are found again after a restart from its lineage, which
@@ -151,7 +144,7 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 		return failure(request, "invalid_input", err.Error(), wire.OutcomeRejected)
 	}
 	if len(request.Message) > MaxProviderMessageBytes {
-		return failure(request, "invalid_input", "provider message exceeds configured limit", wire.OutcomeRejected)
+		return failure(request, "invalid_input", "provider message exceeds Beaconcrypt frame limit", wire.OutcomeRejected)
 	}
 	if request.Scheme != "" && !isBeaconcryptScheme(request.Scheme) {
 		return failure(request, "invalid_input", "unsupported cryptographic scheme", wire.OutcomeRejected)
@@ -232,7 +225,7 @@ func (e *Engine) prepareProfile(op *operation, request wire.Request) wire.Respon
 	if err := e.ensure(op, true); err != nil {
 		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
 	}
-	// Version 2 adds the ML-DSA-65 key that Beaconcrypt 0.7 beacons pin to
+	// The material carries the ML-DSA-65 key that beacons pin to
 	// authenticate registration responses.
 	material, _ := json.Marshal(struct {
 		Version              int    `json:"version"`

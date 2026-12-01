@@ -47,7 +47,7 @@ func TestSenderKeyIDRejectsMalformedAndConcatenatedFrames(t *testing.T) {
 		"negative key":      append([]byte{0x85, 1, 2, 1, 0x20}, valid[5:]...),
 		"nested sequence":   append([]byte{0x85, 1, 2, 0x81, 1}, valid[4:]...),
 		"huge byte length":  {0x85, 1, 2, 1, 7, 0x5b, 255, 255, 255, 255, 255, 255, 255, 255},
-		"old Cap'n Proto":   {0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		"zero-prefixed":     {0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 	}
 	for name, input := range inputs {
 		t.Run(name, func(t *testing.T) {
