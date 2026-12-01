@@ -49,8 +49,8 @@ type requestIndex struct {
 	SessionRef  string `json:"session_ref,omitempty"`
 }
 
-// ownerDataVersion 2 adds the Beaconcrypt 0.7 ML-DSA-65 key. Version 1 owners
-// hold pre-0.7 checkpoints, which Beaconcrypt rejects without migration.
+// ownerDataVersion identifies the owner metadata layout, which records the
+// campaign's identity and ML-DSA-65 public keys. Other versions are rejected.
 const ownerDataVersion = 2
 
 type ownerData struct {

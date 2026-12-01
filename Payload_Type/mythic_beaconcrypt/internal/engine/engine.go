@@ -261,7 +261,7 @@ func (e *Engine) perform(ctx context.Context, request wire.Request) (wire.Respon
 		}
 		profileRef := uuid.NewString()
 		e.data.Profiles[profileRef] = profile{OperationID: request.OperationScopeID}
-		// Version 2 adds the ML-DSA-65 key that Beaconcrypt 0.7 beacons pin to
+		// The material carries the ML-DSA-65 key that beacons pin to
 		// authenticate registration responses.
 		material, _ := json.Marshal(struct {
 			Version              int    `json:"version"`

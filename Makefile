@@ -3,9 +3,6 @@ SERVICE_DIR := Payload_Type/mythic_beaconcrypt
 .PHONY: setup native build test test-integration test-poseidon test-transport vet fmt-check run
 
 setup: native
-	@if [ "$$(git config --local --get core.hooksPath)" = ".githooks" ]; then \
-		git config --local --unset core.hooksPath; \
-	fi
 	pre-commit install
 
 native build test test-integration test-poseidon test-transport vet run:

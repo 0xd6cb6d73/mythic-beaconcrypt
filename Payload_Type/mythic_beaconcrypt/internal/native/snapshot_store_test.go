@@ -195,7 +195,7 @@ func TestCallerSnapshotStoreFailedCASSuppressesOutputAndPoisonsOwner(t *testing.
 						t.Fatal("registration reply escaped a failed CAS")
 					}
 				}
-				// A callback error may follow a durable write, so 0.7 reports it as an
+				// A callback error may follow a durable write, so the library reports it as an
 				// unknown commit outcome rather than a comparison conflict.
 				want := beaconcrypt.StatusCommitUnknown
 				if failure == "mismatch" {

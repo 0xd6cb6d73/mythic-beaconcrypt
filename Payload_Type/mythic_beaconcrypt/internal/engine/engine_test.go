@@ -766,10 +766,10 @@ func TestStagingRetryAndOperationClaims(t *testing.T) {
 
 func TestRestoreRejectsIdentityMetadataMismatch(t *testing.T) {
 	for name, corrupt := range map[string]func(*ownerData){
-		"identity":        func(data *ownerData) { data.IdentityPK = []byte("wrong-public-key") },
-		"mldsa":           func(data *ownerData) { data.MLDSAPK = []byte("wrong-mldsa-key") },
-		"missing mldsa":   func(data *ownerData) { data.MLDSAPK = nil },
-		"pre-0.7 version": func(data *ownerData) { data.Version = 1 },
+		"identity":      func(data *ownerData) { data.IdentityPK = []byte("wrong-public-key") },
+		"mldsa":         func(data *ownerData) { data.MLDSAPK = []byte("wrong-mldsa-key") },
+		"missing mldsa": func(data *ownerData) { data.MLDSAPK = nil },
+		"other version": func(data *ownerData) { data.Version = 1 },
 	} {
 		t.Run(name, func(t *testing.T) { testRestoreRejectsMetadata(t, corrupt) })
 	}
