@@ -68,8 +68,9 @@ executables (`mode=default`) with exactly one direct `http` profile or one P2P
 `tcp` profile. Disable `static` and `garble`. The payload container must provide
 the matching target compiler for its CGO dependencies. The native backend also
 requires the native archive; WASM uses a complete Beaconcrypt Go/WASM bundle
-configured in the builder with its verified SHA256. See the Poseidon checkout's
-README for bundle configuration and release availability. Other targets,
+configured in the builder with its verified SHA256. See
+`documentation-payload/poseidon/crypto_providers.md` in the Poseidon checkout
+for bundle configuration and release availability. Other targets,
 transports, and multiple C2 profiles are rejected by this integration; these restrictions do not
 apply to AES builds.
 
