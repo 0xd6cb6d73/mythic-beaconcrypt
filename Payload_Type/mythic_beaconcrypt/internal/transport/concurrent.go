@@ -11,7 +11,10 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-const concurrentRPCWorkers = 32
+// ConcurrentRPCWorkers is the number of business requests served at once.
+// A backend whose requests can wait for each other must leave some of them
+// free, or one backlog delays every other request in the queue.
+const ConcurrentRPCWorkers = 32
 
 type concurrentRPC struct {
 	ctx     context.Context
@@ -56,7 +59,7 @@ func (b *Broker) startConcurrentRPC(registration concurrentRPC) error {
 	if err = ch.QueueBind(registration.route, registration.route, Exchange, false, nil); err != nil {
 		return err
 	}
-	if err = ch.Qos(concurrentRPCWorkers, 0, false); err != nil {
+	if err = ch.Qos(ConcurrentRPCWorkers, 0, false); err != nil {
 		return err
 	}
 	if err = ch.Confirm(false); err != nil {
@@ -88,7 +91,16 @@ func (b *Broker) startConcurrentRPC(registration concurrentRPC) error {
 	// Handler work proceeds independently; only publication confirmation is
 	// serialized so mandatory returns can be associated with one exact reply.
 	publisher := &sync.Mutex{}
-	for range concurrentRPCWorkers {
+	publish := func(ctx context.Context, delivery amqp.Delivery, mandatory bool, body []byte) (bool, error) {
+		confirmation, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", delivery.ReplyTo, mandatory, false, amqp.Publishing{
+			ContentType: "application/json", Body: body, CorrelationId: delivery.CorrelationId,
+		})
+		if err != nil {
+			return false, err
+		}
+		return confirmation.WaitContext(ctx)
+	}
+	for range ConcurrentRPCWorkers {
 		go func() {
 			for {
 				select {
@@ -101,7 +113,7 @@ func (b *Broker) startConcurrentRPC(registration concurrentRPC) error {
 						b.fail(errors.New("SDK concurrent RPC consumer stopped"))
 						return
 					}
-					if err := b.handleConcurrentRPC(registration, ch, publisher, returned, delivery); err != nil {
+					if err := b.handleConcurrentRPC(registration, publish, publisher, returned, delivery); err != nil {
 						b.fail(err)
 						return
 					}
@@ -112,7 +124,15 @@ func (b *Broker) startConcurrentRPC(registration concurrentRPC) error {
 	return nil
 }
 
-func (b *Broker) handleConcurrentRPC(registration concurrentRPC, ch *amqp.Channel, publisher *sync.Mutex, returned <-chan amqp.Return, delivery amqp.Delivery) error {
+// replyPublisher publishes one reply to delivery.ReplyTo and waits for the
+// broker's confirmation, which is false for a negative acknowledgement.
+type replyPublisher func(ctx context.Context, delivery amqp.Delivery, mandatory bool, body []byte) (bool, error)
+
+// handleConcurrentRPC answers one delivery. Only a broker failure is returned:
+// a request that cannot be answered, or a reply that cannot be routed, affects
+// that request alone. Any broker client can publish such a request, and ending
+// the worker would lose every other in-flight request.
+func (b *Broker) handleConcurrentRPC(registration concurrentRPC, publish replyPublisher, publisher *sync.Mutex, returned <-chan amqp.Return, delivery amqp.Delivery) error {
 	requestCtx := registration.ctx
 	if token, ok := sdk.AuthTokenFromHeaders(delivery.Headers); ok {
 		requestCtx = sdk.NewContextWithAuthToken(requestCtx, token)
@@ -126,8 +146,13 @@ func (b *Broker) handleConcurrentRPC(registration concurrentRPC, ch *amqp.Channe
 		return errors.New("SDK worker stopped")
 	default:
 	}
+	// A request without reply_to cannot be answered, so it is dropped before
+	// the handler runs and does nothing.
+	if delivery.ReplyTo == "" {
+		return delivery.Ack(false)
+	}
 	body, err := registration.handler(ctx, delivery.Body)
-	if err != nil || !json.Valid(body) || len(body) > MaxBodyBytes || delivery.ReplyTo == "" {
+	if err != nil || !json.Valid(body) || len(body) > MaxBodyBytes {
 		return errors.New("invalid SDK concurrent RPC response")
 	}
 	publisher.Lock()
@@ -141,13 +166,7 @@ func (b *Broker) handleConcurrentRPC(registration concurrentRPC, ch *amqp.Channe
 	// while still delivering them. Confirm broker acceptance without requiring
 	// a queue route for that pseudo-address; Mythic retries lost responses.
 	mandatory := !strings.HasPrefix(delivery.ReplyTo, "amq.rabbitmq.reply-to.")
-	confirmation, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", delivery.ReplyTo, mandatory, false, amqp.Publishing{
-		ContentType: "application/json", Body: body, CorrelationId: delivery.CorrelationId,
-	})
-	if err != nil {
-		return err
-	}
-	confirmed, err := confirmation.WaitContext(ctx)
+	confirmed, err := publish(ctx, delivery, mandatory, body)
 	if err != nil {
 		return err
 	}
@@ -156,9 +175,11 @@ func (b *Broker) handleConcurrentRPC(registration concurrentRPC, ch *amqp.Channe
 	}
 	// RabbitMQ sends a mandatory return before its publication confirmation;
 	// amqp091-go dispatches returns before completing deferred confirmations.
+	// A returned reply had no queue to go to: it is lost for this request
+	// only. The handler's result is already saved in Mythic, and Mythic sends
+	// the request again when no reply arrives.
 	select {
 	case <-returned:
-		return errors.New("SDK concurrent RPC reply was unroutable")
 	default:
 	}
 	return delivery.Ack(false)

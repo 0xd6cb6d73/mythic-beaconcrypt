@@ -54,7 +54,7 @@ make vet
 
 `scripts/build-native.sh` downloads the host's `gobinds` static archive from the exact Beaconcrypt GitHub release pinned in `go.mod`. `scripts/beaconcrypt-releases.txt` records each supported version, Rust target, asset name, and SHA-256. Every cache hit verifies the archive checksum. Downloads are checked before atomic publication under a cache lock; failed downloads leave the previous cache intact. An unlisted version or target fails explicitly and must be added with a verified release checksum. There is no source-build fallback.
 
-The cache remains `.build/native-target/release/libbeaconcrypt.a` with a matching `module-version` file. `scripts/go.sh` uses this archive for cgo and refuses a missing or differently pinned dependency. The Go module cache is unchanged. The Docker build uses the same downloader and a C compiler, without a Rust toolchain. When replacing the archive at the same module version, run `go clean -cache` once before manual builds: Go does not track changes to external static libraries in its build cache. Fresh container builds already relink the downloaded archive.
+The cache remains `.build/native-target/release/libbeaconcrypt.a` with a matching `module-version` file. `scripts/go.sh` uses this archive for cgo and refuses to run unless its SHA-256 is the pinned digest for the host. It checks with `scripts/build-native.sh --verify`, which uses the same manifest lookup and never downloads. The Go module cache is unchanged. The Docker build uses the same downloader and a C compiler, without a Rust toolchain. When replacing the archive at the same module version, run `go clean -cache` once before manual builds: Go does not track changes to external static libraries in its build cache. Fresh container builds already relink the downloaded archive.
 
 GitHub Actions checks formatting, vet, race tests, `govulncheck`, and `golangci-lint`. Native archive preparation runs before analysis so cgo packages are included.
 
@@ -138,6 +138,7 @@ The provider uses Beaconcrypt's `RowServer`, which keeps one row per peer plus a
 | Registration, completion | the allocator, the new peer's row (absent) | both |
 | Creating an operation's server | identity and allocator (absent) | both |
 | Opening it | identity | nothing |
+| Profile for an open server | identity | nothing |
 
 A store adapter implements the library's `RowStore` over Mythic storage. `Load` calls `load` and records the row's revision, or that it was absent. `Store` buffers, and refuses a row the transaction did not read. `Commit` sends one Mythic `commit` that expects every row read at its recorded revision (or absent), writes the buffered rows, and saves the request's result. `Rollback` discards. A transaction that writes nothing and has no result sends nothing. Storage calls are authorized by the current request's context; the library's callbacks take no context, so the adapter is bound to the request for the duration of each server call.
 
@@ -159,12 +160,17 @@ including request-scoped container authorization. RPC bodies are ordinary JSON.
 Mythic sends its normal transient authorization-context token in the AMQP header;
 the provider forwards that context for storage calls. Mythic binds the context to
 the registered provider and derives storage ownership from that identity.
+Mythic validates the context only when a storage call presents it, so a request
+is answered successfully only once Mythic has accepted one of its storage calls.
+A profile for an operation whose server is already open therefore still loads
+the identity row. A request whose storage calls are refused leaves no record in
+the provider.
 
 The request context exists only while the crypto request is in flight. Tokens
 are excluded from durable request digests, rows, and retained results. The
 provider does not retain operator credentials from container startup messages.
 
-Set `RABBITMQ_URL` to the Mythic AMQP URL, or supply `RABBITMQ_PASSWORD` with optional `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, and `RABBITMQ_VHOST`. Defaults match the container SDK: `mythic_rabbitmq:5672`, user `mythic_user`, vhost `mythic_vhost`. The pinned SDK only supports AMQP; AMQPS is rejected. Broker confidentiality therefore requires a protected network or an external secure tunnel. Avoid printing credential-bearing environment values.
+Set `RABBITMQ_URL` to the Mythic AMQP URL, or supply `RABBITMQ_PASSWORD` with optional `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, and `RABBITMQ_VHOST`. Defaults match the container SDK: `mythic_rabbitmq:5672`, user `mythic_user`, vhost `mythic_vhost`. The pinned SDK only supports AMQP; AMQPS is rejected. A link-local IPv6 host may carry a zone, written `[fe80::1%25eth0]` in the URL. The SDK rebuilds the URL from its parts and logs it, password included, when it cannot parse it, so an address it would not reproduce exactly is refused at startup with an error that does not repeat it. Broker confidentiality therefore requires a protected network or an external secure tunnel. Avoid printing credential-bearing environment values.
 
 Start the service without a separate initialization command:
 
@@ -197,7 +203,7 @@ Mythic and its storage RPC handlers must already be running. If using the option
 
 The image contains an empty `.env` beside its binary because SDK initialization requires that file. Provider-specific settings are read from the process environment; copying the repository's `.env.example` alone does not load them.
 
-The service needs one active replica per registered provider. It binds exclusive AMQP consumers before accepting requests, so a duplicate process cannot take requests during startup. Broker loss or an uncertain SDK transport timeout ends the process; the Compose restart policy starts a fresh worker, which opens each operation's server as requests arrive. SDK retries can repeat an identical storage request after an uncertain publish; durable request digests and operation results provide reconciliation.
+The service needs one active replica per registered provider. It binds exclusive AMQP consumers before accepting requests, so a duplicate process cannot take requests during startup. Broker loss or an uncertain SDK transport timeout ends the process; the Compose restart policy starts a fresh worker, which opens each operation's server as requests arrive. A single request cannot end it: one published without `reply_to` is acknowledged and dropped before it runs, and a reply the broker cannot route is lost for that request only; Mythic sends the request again after its reply wait. SDK retries can repeat an identical storage request after an uncertain publish; durable request digests and operation results provide reconciliation.
 
 Select `provider:beaconcrypt:beaconcrypt` in a Mythic crypto parameter. The
 worker advertises one scheme, `beaconcrypt`, which names the server protocol.
@@ -233,7 +239,7 @@ Before native decryption, a bounded deterministic CBOR parser checks that the ad
 
 Requests within one operation run one at a time; different operations have separate servers and rows, and the provider's bounded concurrent consumer can serve them in parallel. Mythic's storage RPC consumer keeps its standard serial dispatch, so a slow storage request can delay storage requests of other operations.
 
-That is the provider's admission limit. A request waits for its operation for at most half of `BEACONCRYPT_RPC_TIMEOUT` (10 seconds with the default), which leaves the other half for its own storage calls and native step. A request still waiting after that fails with code `busy` and outcome `unresolved`. It has read no storage and touched no session. Mythic keeps a reply that it could not seal and sends the same seal request when the agent retries, and an agent resends a frame that was not opened, so load beyond what one operation can serve appears as `busy` failures in Mythic's event log and as slower callbacks, not as lost state.
+That is the provider's admission limit. A request waits for its operation for at most half of `BEACONCRYPT_RPC_TIMEOUT` and never more than 5 seconds (5 seconds with the default), which leaves at least the other half for its own storage calls and native step. The 5-second cap matters because Mythic waits 10 seconds for each reply and then sends the request again: a refusal sent any later would not be seen. The provider serves 32 requests at once and a waiting request holds one of them, so at most 16 requests wait in total, and at most 8 for one operation; a request for an operation that is not busy never waits behind them. A request still waiting after its limit, or one that finds no place to wait, fails with code `busy` and outcome `unresolved`. It has read no storage and touched no session. Mythic keeps a reply that it could not seal and sends the same seal request when the agent retries, and an agent resends a frame that was not opened, so load beyond what one operation can serve appears as `busy` failures in Mythic's event log and as slower callbacks, not as lost state.
 
 An authenticated request cannot reach another operation's rows. A session's `state_id` must name the row the native step actually reads: a state ID of another session, or of another operation's lineage, is refused and nothing is committed. A saved result is returned only for a request with the same digest, which covers the operation, so one operation never receives another's result.
 
@@ -250,7 +256,7 @@ A rejection that changes nothing, such as a replayed or corrupted frame, an unkn
 
 Registration commits twice: acceptance writes the replay marker, then completion writes the allocator and the new peer's row with the result. A registration interrupted between the two, or whose completion fails, leaves its marker. Its retry, under the same or a new request ID, is refused with the definite `rejected` failure `registration_refused`, and writes nothing; the agent must register again with a fresh registration. When the provider knows acceptance committed but completion did not, it returns `registration_failed`, also `rejected`, without waiting for a retry.
 
-Request idempotency comes from Mythic's storage result journal. Mythic enforces retention: it deletes saved results once they are older than the advertised `result_retention_seconds` (default 86,400, set with `BEACONCRYPT_RESULT_RETENTION_SECONDS`). The provider refuses to start with a value below 300, because Mythic rejects a registration that advertises less: 300 seconds is the lease of a callback exchange, during which Mythic may repeat a request and needs its saved result. A request whose result has been deleted is new input. Replayed ciphertext is then refused by the ratchet and a replayed registration by its replay marker, both without a commit; a repeated seal produces a fresh record.
+Request idempotency comes from Mythic's storage result journal. Mythic enforces retention: it deletes saved results once they are older than the advertised `result_retention_seconds` (default 86,400, set with `BEACONCRYPT_RESULT_RETENTION_SECONDS`). The value must be from 300 to 2,147,483,647, and the provider refuses to start with any other. Mythic rejects a registration that advertises less than 300: 300 seconds is the lease of a callback exchange, during which Mythic may repeat a request and needs its saved result. Mythic's retention job reads the value as a 32-bit integer, so a larger value would make it fail and prune nothing for any provider. A request whose result has been deleted is new input. Replayed ciphertext is then refused by the ratchet and a replayed registration by its replay marker, both without a commit; a repeated seal produces a fresh record.
 
 The provider does not limit the number of sessions in an operation, and nothing reclaims a session.
 

@@ -3,8 +3,13 @@ set -euo pipefail
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$project_root"
-if [[ $# != 0 ]]; then
-    printf '%s\n' 'Usage: build-native.sh' >&2
+# --verify checks the cached archive against the pinned release and never
+# downloads; scripts/go.sh uses it before linking the archive.
+verify_only=
+if [[ $# == 1 && $1 == --verify ]]; then
+    verify_only=1
+elif [[ $# != 0 ]]; then
+    printf '%s\n' 'Usage: build-native.sh [--verify]' >&2
     exit 1
 fi
 host_os=$(go env GOHOSTOS)
@@ -47,6 +52,10 @@ marker="$native_target/module-version"
 if [[ -f "$archive" && -f "$marker" ]] && [[ $(cat "$marker") == "$module_version" ]] &&
     printf '%s  %s\n' "$expected_sha" "$archive" | sha256sum --check --status; then
     exit 0
+fi
+if [[ -n "$verify_only" ]]; then
+    printf 'Native library is not the pinned Beaconcrypt %s release archive for %s; run ./scripts/build-native.sh.\n' "$module_version" "$rust_target" >&2
+    exit 1
 fi
 command -v curl >/dev/null || { printf '%s\n' 'curl is required to download the pinned Beaconcrypt release archive.' >&2; exit 1; }
 stage=$(mktemp -d "$native_target/.release-download.XXXXXX")

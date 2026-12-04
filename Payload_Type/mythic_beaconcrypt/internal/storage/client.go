@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/transport"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
@@ -25,6 +26,18 @@ type Store interface {
 
 // ErrUnauthorized marks Mythic's refusal of the request's authorization context.
 var ErrUnauthorized = errors.New("crypto storage authorization refused")
+
+type authorizationKey struct{}
+
+// TrackAuthorization returns a context whose storage calls record whether
+// Mythic accepted its authorization context, and a function that reports
+// whether any did. Mythic validates the context only when a storage call
+// presents it, and answers a refused one without correlation fields; any
+// correlated reply other than an authorization failure accepts it.
+func TrackAuthorization(ctx context.Context) (context.Context, func() bool) {
+	accepted := new(atomic.Bool)
+	return context.WithValue(ctx, authorizationKey{}, accepted), accepted.Load
+}
 
 type Client struct {
 	caller transport.Caller
@@ -86,6 +99,9 @@ func (c *Client) call(ctx context.Context, method string, input, output any) err
 	}
 	if result.APIVersion != wire.APIVersion || result.RequestID != req.RequestID || result.ProviderName != c.name {
 		return errors.New("mismatched crypto storage response")
+	}
+	if accepted, ok := ctx.Value(authorizationKey{}).(*atomic.Bool); ok && (result.Success || result.Error != nil && result.Error.Code != "unauthorized") {
+		accepted.Store(true)
 	}
 	if !result.Success {
 		if result.Error == nil || result.Error.Code == "" || len(result.Result) != 0 {

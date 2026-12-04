@@ -246,3 +246,50 @@ func TestStorageClientForwardsTransientSDKAuthorization(t *testing.T) {
 		t.Fatalf("unexpected storage failure: %v", err)
 	}
 }
+
+// Mythic validates a request's authorization context only when a storage
+// call presents it. Any correlated reply except an authorization failure
+// shows that it accepted the context; Mythic answers a refused context
+// without correlation fields.
+func TestStorageClientRecordsWhetherMythicAcceptedTheAuthorization(t *testing.T) {
+	stored := json.RawMessage(`{"namespace":"ns","state_id":"row","revision":1,"state_blob":"AA==","provider_json":{}}`)
+	for name, test := range map[string]struct {
+		reply    func(request) []byte
+		accepted bool
+	}{
+		"success": {func(req request) []byte {
+			return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Success: true, Result: stored})
+		}, true},
+		"not found": {func(req request) []byte {
+			return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.StorageFailure{Code: "not_found", Message: "absent"}})
+		}, true},
+		"refused context": {func(request) []byte {
+			return []byte(`{"success":false,"error":{"code":"unauthorized","message":"invalid crypto storage request or authorization context"}}`)
+		}, false},
+		"unregistered provider": {func(req request) []byte {
+			return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.StorageFailure{Code: "unauthorized", Message: "crypto provider is not registered"}})
+		}, false},
+		"another request's reply": {func(req request) []byte {
+			return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: "00000000-0000-4000-8000-000000000000", ProviderName: req.ProviderName, Success: true, Result: stored})
+		}, false},
+		"no reply": {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newTestClient(t, func(_ context.Context, route string, body []byte) ([]byte, error) {
+				req := decodeRequest(t, route, body)
+				if test.reply == nil {
+					return nil, errors.New("reply lost")
+				}
+				return test.reply(req), nil
+			})
+			ctx, authorized := TrackAuthorization(context.Background())
+			if authorized() {
+				t.Fatal("authorization recorded before any storage call")
+			}
+			_, _ = client.Load(ctx, wire.StateKey{Namespace: "ns", StateID: "row"})
+			if authorized() != test.accepted {
+				t.Fatalf("recorded accepted=%v, want %v", authorized(), test.accepted)
+			}
+		})
+	}
+}

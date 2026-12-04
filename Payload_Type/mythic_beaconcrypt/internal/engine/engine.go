@@ -43,6 +43,19 @@ const (
 	// waiting for its operation. The rest is kept for the request's own
 	// storage calls and native step.
 	admissionShare = 2
+	// maxAdmissionWait caps that wait. Mythic waits 10 seconds for each reply
+	// and then sends the request again, so a refusal must reach it well inside
+	// that time to be seen at all.
+	maxAdmissionWait = 5 * time.Second
+	// MaxWaitingRequests bounds the requests waiting for busy operations,
+	// across all operations. A waiting request holds one of the transport's
+	// concurrent workers, so this is half of them: backlogs can never hold
+	// every worker, and a request for an operation that is not busy is served
+	// at once.
+	MaxWaitingRequests = 16
+	// maxWaitingPerOperation bounds the requests waiting for one operation,
+	// so a single backlog takes at most half of the places to wait.
+	maxWaitingPerOperation = MaxWaitingRequests / 2
 )
 
 // errRejected aborts a transaction whose request the engine refuses; the
@@ -61,7 +74,9 @@ func isBeaconcryptScheme(scheme string) bool { return scheme == Scheme }
 // derives from the namespace, the server key ID and the operation ID; there is
 // no index record. Requests within an operation run one at a time and wait
 // for each other only within their admission budget (see admit); operations
-// run independently. Callers must authenticate requests before Handle.
+// run independently. Callers must check that a request's authorization
+// context is the one its delivery carries; Mythic validates that context when
+// a storage call presents it, and every successful request makes one.
 type Engine struct {
 	mu         sync.Mutex
 	config     Config
@@ -69,11 +84,17 @@ type Engine struct {
 	store      Store
 	operations map[int]*operation
 	closed     bool
+	// waiting counts the requests waiting for any operation.
+	waiting int
 }
 
 type operation struct {
 	// gate holds one token while a request owns the operation.
-	gate       chan struct{}
+	gate chan struct{}
+	// waiting counts the requests waiting for the gate, and refs the requests
+	// holding or waiting for it. Engine.mu guards both.
+	waiting    int
+	refs       int
 	id         int
 	lineage    [32]byte
 	rows       *rowAdapter
@@ -135,7 +156,11 @@ func failure(request wire.Request, code, message, outcome string) wire.Response 
 	return response
 }
 
-func (e *Engine) operation(id int) *operation {
+// enter returns the operation's entry for one request, adding it if needed.
+// The entry stays while any request holds or waits for it, and after that only
+// if its server is open. A request that opened nothing, for example because
+// storage refused its authorization context, leaves nothing behind.
+func (e *Engine) enter(id int) *operation {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -146,7 +171,20 @@ func (e *Engine) operation(id int) *operation {
 		op = &operation{gate: make(chan struct{}, 1), id: id, lineage: Lineage(e.config.Namespace, e.config.ServerKID, id), rows: newRowAdapter(e.store, e.config.Namespace)}
 		e.operations[id] = op
 	}
+	op.refs++
 	return op
+}
+
+// leave ends a request's use of op, after it released the gate.
+func (e *Engine) leave(op *operation) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	op.refs--
+	// With no request left, none holds the gate and op.server is not
+	// changing. Once the engine is closed, Close owns the servers.
+	if !e.closed && op.refs == 0 && op.server == nil {
+		delete(e.operations, op.id)
+	}
 }
 
 // Handle answers one authenticated provider request. The request's transient
@@ -171,11 +209,12 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 			return failure(request, "invalid_input", "unsupported profile configuration", wire.OutcomeRejected)
 		}
 	}
-	op := e.operation(request.OperationScopeID)
+	op := e.enter(request.OperationScopeID)
 	if op == nil {
 		return failure(request, "owner_unavailable", "provider is closed", wire.OutcomeUnresolved)
 	}
-	if !op.admit(ctx) {
+	defer e.leave(op)
+	if !e.admit(ctx, op) {
 		// Nothing ran, but the condition is transient: Mythic keeps a reply it
 		// could not seal and sends the same request again.
 		return failure(request, "busy", "operation is serving other requests; this request had no effect", wire.OutcomeUnresolved)
@@ -184,7 +223,7 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	defer op.rows.bind(ctx)()
 	switch request.Method {
 	case wire.PrepareProfile:
-		return e.prepareProfile(op, request)
+		return e.prepareProfile(ctx, op, request)
 	case wire.BeginSession:
 		return e.beginSession(ctx, op, request)
 	case wire.Open, wire.Seal:
@@ -193,17 +232,19 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	return failure(request, "invalid_input", "unsupported operation", wire.OutcomeRejected)
 }
 
-// admit takes the operation for one request. A request with a deadline waits
-// for at most 1/admissionShare of the time it has left on arrival and is
-// refused after that, so an admitted request always keeps the rest of its
-// budget for its own work. A request that started its storage calls with
-// almost no time left would run into the transport's timeout, which ends the
-// process for every operation.
-func (op *operation) admit(ctx context.Context) bool {
+// admit takes the operation for one request. A request takes a free
+// operation at once. For a busy one it waits, if one of the places to wait is
+// free (see MaxWaitingRequests), and is refused at once otherwise. A request
+// with a deadline waits for at most 1/admissionShare of the time it has left
+// on arrival, and never more than maxAdmissionWait, and is refused after
+// that. An admitted request therefore keeps the rest of its budget for its own
+// work: one that started its storage calls with almost no time left would run
+// into the transport's timeout, which ends the process for every operation.
+func (e *Engine) admit(ctx context.Context, op *operation) bool {
 	wait := ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
-		wait, cancel = context.WithDeadline(ctx, time.Now().Add(time.Until(deadline)/admissionShare))
+		wait, cancel = context.WithDeadline(ctx, time.Now().Add(admissionWait(time.Until(deadline))))
 		defer cancel()
 	}
 	if wait.Err() != nil {
@@ -212,9 +253,43 @@ func (op *operation) admit(ctx context.Context) bool {
 	select {
 	case op.gate <- struct{}{}:
 		return true
+	default:
+	}
+	if !e.startWaiting(op) {
+		return false
+	}
+	defer e.stopWaiting(op)
+	select {
+	case op.gate <- struct{}{}:
+		return true
 	case <-wait.Done():
 		return false
 	}
+}
+
+// admissionWait is how long a request with remaining time left may wait for
+// its operation.
+func admissionWait(remaining time.Duration) time.Duration {
+	return min(remaining/admissionShare, maxAdmissionWait)
+}
+
+// startWaiting takes a place to wait for op, if one is free.
+func (e *Engine) startWaiting(op *operation) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.waiting >= MaxWaitingRequests || op.waiting >= maxWaitingPerOperation {
+		return false
+	}
+	e.waiting++
+	op.waiting++
+	return true
+}
+
+func (e *Engine) stopWaiting(op *operation) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.waiting--
+	op.waiting--
 }
 
 func (op *operation) release() { <-op.gate }
@@ -262,10 +337,18 @@ func (e *Engine) ensure(op *operation, create bool) error {
 }
 
 // prepareProfile returns the same material for every profile of an operation,
-// so it keeps no record and saves no result.
-func (e *Engine) prepareProfile(op *operation, request wire.Request) wire.Response {
+// so it keeps no record and saves no result. Opening the server reads its
+// identity row; an open server needs no storage, so the row is loaded anyway,
+// because Mythic authorizes a request only through its storage calls.
+func (e *Engine) prepareProfile(ctx context.Context, op *operation, request wire.Request) wire.Response {
+	opened := op.server != nil
 	if err := e.ensure(op, true); err != nil {
 		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
+	}
+	if opened {
+		if _, err := e.store.Load(ctx, wire.StateKey{Namespace: e.config.Namespace, StateID: op.identityID}); err != nil {
+			return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
+		}
 	}
 	// The material carries the ML-DSA-65 key that beacons pin to
 	// authenticate registration responses.

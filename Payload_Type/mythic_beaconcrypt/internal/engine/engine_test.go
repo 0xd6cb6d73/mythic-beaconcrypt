@@ -581,6 +581,10 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 
 	// Hold the operation inside one request's commit.
 	entered, proceed := make(chan struct{}), make(chan struct{})
+	var proceedOnce sync.Once
+	release := func() { proceedOnce.Do(func() { close(proceed) }) }
+	// Released before the engine closes, which waits for the held request.
+	t.Cleanup(release)
 	var holding atomic.Bool
 	store.BeforeCommit = func(wire.CommitRequest) {
 		if holding.CompareAndSwap(false, true) {
@@ -594,9 +598,12 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	}()
 	<-entered
 
-	// A queued request gives up after half its budget, leaves the other half
-	// unused, and touches neither storage nor the session.
-	const budget = 2 * time.Second
+	// A queued request gives up after its admission limit, leaves the rest of
+	// its budget unused, and touches neither storage nor the session. With
+	// BEACONCRYPT_RPC_TIMEOUT's default budget the limit is maxAdmissionWait,
+	// not half the budget, so the refusal reaches Mythic well within the 10
+	// seconds it waits for each reply.
+	const budget = 20 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	queued := sessionRequest(wire.Seal, session, []byte("queued"))
@@ -607,7 +614,7 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	if err := response.Validate(queued); !errors.Is(err, response.Error) {
 		t.Fatalf("refusal is not a valid correlated failure: %v", err)
 	}
-	if waited < budget/admissionShare || ctx.Err() != nil {
+	if waited < maxAdmissionWait || waited > maxAdmissionWait+time.Second || ctx.Err() != nil {
 		t.Fatalf("refused after %s of a %s budget (context: %v)", waited, budget, ctx.Err())
 	}
 	if after := store.Stats(); after != before {
@@ -620,10 +627,276 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	// Another operation is not delayed.
 	begin(t, e, other)
 
-	close(proceed)
+	release()
 	if response := <-held; !response.Success {
 		t.Fatalf("held request failed: %+v", response.Error)
 	}
 	// The refused request had no effect, so sending it again runs it once.
 	mustHandle(t, e, queued)
+}
+
+// A request waits for half of the time it has left, and never so long that
+// Mythic, which waits 10 seconds for each reply, would miss its refusal.
+func TestAdmissionWaitIsHalfTheBudgetAndAtMostFiveSeconds(t *testing.T) {
+	for remaining, want := range map[time.Duration]time.Duration{
+		time.Second:      500 * time.Millisecond,
+		2 * time.Second:  time.Second,
+		8 * time.Second:  4 * time.Second,
+		10 * time.Second: 5 * time.Second,
+		20 * time.Second: 5 * time.Second,
+		30 * time.Second: 5 * time.Second,
+	} {
+		if got := admissionWait(remaining); got != want {
+			t.Errorf("admission wait with %s left is %s, want %s", remaining, got, want)
+		}
+	}
+}
+
+// storageHold stops a request at its first storage call until release is
+// closed, so the request holds its operation meanwhile.
+type storageHold struct {
+	entered, release chan struct{}
+	once, freed      sync.Once
+}
+
+func (h *storageHold) free() { h.freed.Do(func() { close(h.release) }) }
+
+type storageHoldKey struct{}
+
+func newStorageHold() *storageHold {
+	return &storageHold{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+// unissuedTokenKey marks a request whose authorization context Mythic never
+// issued, so storage refuses every call it makes.
+type unissuedTokenKey struct{}
+
+var errUnissuedToken = errors.New("invalid crypto storage request or authorization context")
+
+func withUnissuedToken(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unissuedTokenKey{}, true)
+}
+
+// holdInStorage makes store stop each request whose context carries a
+// storageHold, and then refuse it if its token was never issued. Call it
+// after creating the engine: the holds are freed before the engine closes,
+// which waits for every held operation.
+func holdInStorage(t *testing.T, store *mythicstore.Store, holds ...*storageHold) {
+	t.Cleanup(func() {
+		for _, hold := range holds {
+			hold.free()
+		}
+	})
+	store.CheckContext = func(ctx context.Context) error {
+		if hold, ok := ctx.Value(storageHoldKey{}).(*storageHold); ok {
+			hold.once.Do(func() { close(hold.entered) })
+			<-hold.release
+		}
+		if ctx.Value(unissuedTokenKey{}) != nil {
+			return errUnissuedToken
+		}
+		return nil
+	}
+}
+
+func operationEntries(e *Engine) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.operations)
+}
+
+func awaitWaiting(t *testing.T, e *Engine, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.mu.Lock()
+		waiting := e.waiting
+		e.mu.Unlock()
+		if waiting == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests waiting, want %d", waiting, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Each waiting request holds a transport worker, so backlogs wait only within
+// MaxWaitingRequests and the excess is refused at once. A request for an
+// operation that is not busy needs no place to wait.
+func TestBusyOperationsWaitOnlyWithinTheirPlaces(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	// Operations 1, 2 and 3 each run one request that stays inside its first
+	// storage call.
+	holds := []*storageHold{newStorageHold(), newStorageHold(), newStorageHold()}
+	holdInStorage(t, store, holds...)
+	holders := make(chan wire.Response, len(holds))
+	for i, hold := range holds {
+		operation := i + 1
+		go func() {
+			holders <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, hold), testRequest(wire.PrepareProfile, operation))
+		}()
+		<-hold.entered
+	}
+	results := make(chan wire.Response, 2*MaxWaitingRequests)
+	send := func(operation, count int) {
+		for range count {
+			go func() {
+				// BEACONCRYPT_RPC_TIMEOUT's default budget.
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				results <- e.Handle(ctx, testRequest(wire.PrepareProfile, operation))
+			}()
+		}
+	}
+	refusedAtOnce := func(count int) {
+		t.Helper()
+		for range count {
+			select {
+			case response := <-results:
+				requireFailure(t, response, "busy", wire.OutcomeUnresolved)
+			case <-time.After(2 * time.Second):
+				t.Fatal("a request with no place to wait was not refused at once")
+			}
+		}
+	}
+
+	// Operation 1's backlog takes its own places; the rest is refused.
+	send(1, maxWaitingPerOperation+2)
+	refusedAtOnce(2)
+	awaitWaiting(t, e, maxWaitingPerOperation)
+	// Operation 2's backlog takes the remaining places.
+	send(2, maxWaitingPerOperation)
+	awaitWaiting(t, e, MaxWaitingRequests)
+	// Operation 3 has no waiting request, but no place is free.
+	send(3, 1)
+	refusedAtOnce(1)
+	// An operation that is not busy is served at once.
+	start := time.Now()
+	mustHandle(t, e, testRequest(wire.PrepareProfile, 4))
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("an idle operation waited %s behind busy ones", elapsed)
+	}
+	select {
+	case response := <-results:
+		t.Fatalf("a waiting request finished while its operation was held: %+v", response.Error)
+	default:
+	}
+
+	for _, hold := range holds {
+		hold.free()
+	}
+	for range holds {
+		if response := <-holders; !response.Success {
+			t.Fatalf("held request failed: %+v", response.Error)
+		}
+	}
+	// Every request that waited is served once its operation is free.
+	for range MaxWaitingRequests {
+		select {
+		case response := <-results:
+			if !response.Success {
+				t.Fatalf("waiting request failed: %+v", response.Error)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a waiting request was not served after its operation became free")
+		}
+	}
+	awaitWaiting(t, e, 0)
+}
+
+// Mythic validates a request's authorization context only through the
+// request's storage calls, so every successful request makes one, including a
+// profile for an operation whose server is already open. A request that
+// storage refuses leaves no operation entry behind.
+func TestStorageAuthorizesEveryRequestAndRefusedRequestsLeaveNothing(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	holdInStorage(t, store)
+	profile := prepare(t, e, testOperation)
+	beacon, session := begin(t, e, profile)
+	forged := withUnissuedToken(context.Background())
+	rows := len(store.Rows("beaconcrypt"))
+
+	store.ResetStats()
+	requireFailure(t, e.Handle(forged, testRequest(wire.PrepareProfile, testOperation)), "owner_unavailable", wire.OutcomeUnresolved)
+	again := mustHandle(t, e, testRequest(wire.PrepareProfile, testOperation))
+	if stats := store.Stats(); stats.Loads != 1 || stats.Commits != 0 || !bytes.Equal(again.AgentConfig, profile.AgentConfig) {
+		t.Fatalf("profile for an open server: %+v", stats)
+	}
+	for _, request := range []wire.Request{beginRequest(profile, newFakeBeacon()), sessionRequest(wire.Open, session, beacon.frame([]byte("x"))), sessionRequest(wire.Seal, session, []byte("x"))} {
+		if response := e.Handle(forged, request); response.Success {
+			t.Fatalf("%s with a token Mythic never issued succeeded", request.Method)
+		}
+	}
+
+	// Requests for other operations: refused by storage, or accepted but
+	// finding no identity to open.
+	unprovisioned := func(operation int) []wire.Request {
+		profile := wire.Response{OperationScopeID: operation, ProfileRef: profileRef(operation), Namespace: "beaconcrypt"}
+		other := session
+		other.OperationScopeID, other.ProfileRef = operation, profile.ProfileRef
+		return []wire.Request{testRequest(wire.PrepareProfile, operation), beginRequest(profile, newFakeBeacon()), sessionRequest(wire.Seal, other, []byte("x"))}
+	}
+	for operation := 100; operation < 150; operation++ {
+		for _, request := range unprovisioned(operation) {
+			if response := e.Handle(forged, request); response.Success {
+				t.Fatalf("%s with a token Mythic never issued succeeded", request.Method)
+			}
+		}
+		for _, request := range unprovisioned(operation)[1:] {
+			if response := e.Handle(context.Background(), request); response.Success {
+				t.Fatalf("%s for an operation without an identity succeeded", request.Method)
+			}
+		}
+	}
+	if entries := operationEntries(e); entries != 1 {
+		t.Fatalf("%d operation entries remain, want only the open operation's", entries)
+	}
+	if after := len(store.Rows("beaconcrypt")); after != rows {
+		t.Fatalf("refused requests changed the rows: %d -> %d", rows, after)
+	}
+}
+
+// A request that leaves an operation must not remove its entry while another
+// request waits for it: that request would then run beside a third one that
+// found a new entry with a free gate.
+func TestOperationEntryOutlivesRequestsWaitingForIt(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	refused, waiting := newStorageHold(), newStorageHold()
+	holdInStorage(t, store, refused, waiting)
+
+	// A request that storage refuses holds the operation inside its first
+	// storage call while another waits for it.
+	first, second := make(chan wire.Response, 1), make(chan wire.Response, 1)
+	go func() {
+		first <- e.Handle(withUnissuedToken(context.WithValue(context.Background(), storageHoldKey{}, refused)), testRequest(wire.PrepareProfile, testOperation))
+	}()
+	<-refused.entered
+	go func() {
+		second <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, waiting), testRequest(wire.PrepareProfile, testOperation))
+	}()
+	awaitWaiting(t, e, 1)
+
+	// The refused request ends; the waiting one takes the operation and stops
+	// in its own storage call.
+	refused.free()
+	requireFailure(t, <-first, "owner_unavailable", wire.OutcomeUnresolved)
+	<-waiting.entered
+	if entries := operationEntries(e); entries != 1 {
+		t.Fatalf("%d operation entries while a request holds the operation", entries)
+	}
+	// The operation is still held, so a third request waits and is refused.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	requireFailure(t, e.Handle(ctx, testRequest(wire.PrepareProfile, testOperation)), "busy", wire.OutcomeUnresolved)
+
+	waiting.free()
+	if response := <-second; !response.Success {
+		t.Fatalf("waiting request failed: %+v", response.Error)
+	}
+	awaitWaiting(t, e, 0)
 }
