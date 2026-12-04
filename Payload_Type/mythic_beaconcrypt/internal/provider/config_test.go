@@ -14,7 +14,23 @@ func configEnvironment(t *testing.T) {
 	for _, name := range []string{"BEACONCRYPT_PROVIDER_NAME", "RABBITMQ_URL", "RABBITMQ_HOST", "RABBITMQ_PORT", "RABBITMQ_USER", "RABBITMQ_PASSWORD", "RABBITMQ_VHOST", "BEACONCRYPT_RPC_TIMEOUT", "BEACONCRYPT_SERVER_KID", "BEACONCRYPT_NAMESPACE", "BEACONCRYPT_STATE_ID", "BEACONCRYPT_MAX_PROFILES", "BEACONCRYPT_MAX_SESSIONS", "BEACONCRYPT_RESULT_RETENTION_SECONDS"} {
 		t.Setenv(name, "")
 	}
-	t.Setenv("RABBITMQ_URL", "amqp://test:password@127.0.0.1:5672/mythic_vhost")
+	t.Setenv("RABBITMQ_URL", "amqp://"+environmentUser+":"+url.QueryEscape(environmentPassword)+"@127.0.0.1:5672/mythic_vhost")
+}
+
+// The credentials of configEnvironment's broker URL.
+const environmentUser, environmentPassword = "env-user-5c2d", "env-secret/91e4"
+
+// requireNoCredentials fails if err names any of the credentials, as written
+// or URL-escaped.
+func requireNoCredentials(t *testing.T, err error, credentials ...string) {
+	t.Helper()
+	for _, credential := range credentials {
+		for _, form := range []string{credential, url.QueryEscape(credential), url.PathEscape(credential)} {
+			if strings.Contains(err.Error(), form) {
+				t.Fatalf("configuration error discloses %q: %v", credential, err)
+			}
+		}
+	}
 }
 
 func TestLoadConfigDefaults(t *testing.T) {
@@ -87,21 +103,33 @@ func TestLoadConfigEscapesBrokerCredentialsAndVirtualHost(t *testing.T) {
 	}
 }
 
+// Each case asserts on the broker credentials its own environment carries.
 func TestLoadConfigRejectsInvalidInputWithoutDisclosingSecrets(t *testing.T) {
-	for _, test := range []struct{ name, value string }{
-		{"RABBITMQ_URL", "amqps://user:secret@example.test"},
-		{"BEACONCRYPT_PROVIDER_NAME", "bad:name"}, {"BEACONCRYPT_PROVIDER_NAME", "bad name"}, {"RABBITMQ_URL", "https://user:secret@example.test"}, {"RABBITMQ_URL", "amqp:///missing-host"}, {"BEACONCRYPT_RPC_TIMEOUT", "999ms"}, {"BEACONCRYPT_RPC_TIMEOUT", "31s"}, {"BEACONCRYPT_RPC_TIMEOUT", "6m"}, {"BEACONCRYPT_RPC_TIMEOUT", "invalid"}, {"BEACONCRYPT_SERVER_KID", "-1"}, {"BEACONCRYPT_SERVER_KID", "18446744073709551616"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "invalid"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "0"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "-1"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "299"},
+	environment := []string{environmentUser, environmentPassword}
+	for _, test := range []struct {
+		name, value string
+		credentials []string
+	}{
+		{"RABBITMQ_URL", "amqps://amqps-user:amqps-secret@example.test", []string{"amqps-user", "amqps-secret"}},
+		{"RABBITMQ_URL", "https://https-user:https-secret@example.test", []string{"https-user", "https-secret"}},
+		{"RABBITMQ_URL", "amqp://hostless-user:hostless-secret@/missing-host", []string{"hostless-user", "hostless-secret"}},
+		// A zone written with a bare "%" does not parse, and the parser's
+		// error quotes the whole URL.
+		{"RABBITMQ_URL", "amqp://zone-user:zone-secret@[fe80::1%eth0]:5672/vhost", []string{"zone-user", "zone-secret"}},
+		{"RABBITMQ_URL", "amqps://zone-user:zone-secret@[fe80::1%25eth0]:5671/vhost", []string{"zone-user", "zone-secret"}},
+		{"BEACONCRYPT_PROVIDER_NAME", "bad:name", environment}, {"BEACONCRYPT_PROVIDER_NAME", "bad name", environment},
+		{"BEACONCRYPT_RPC_TIMEOUT", "999ms", environment}, {"BEACONCRYPT_RPC_TIMEOUT", "31s", environment}, {"BEACONCRYPT_RPC_TIMEOUT", "6m", environment}, {"BEACONCRYPT_RPC_TIMEOUT", "invalid", environment},
+		{"BEACONCRYPT_SERVER_KID", "-1", environment}, {"BEACONCRYPT_SERVER_KID", "18446744073709551616", environment},
+		{"BEACONCRYPT_RESULT_RETENTION_SECONDS", "invalid", environment}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "0", environment}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "-1", environment}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "299", environment}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "2147483648", environment},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		t.Run(test.name+"="+test.value, func(t *testing.T) {
 			configEnvironment(t)
 			t.Setenv(test.name, test.value)
 			_, err := LoadConfig()
 			if err == nil {
 				t.Fatal("invalid configuration accepted")
 			}
-			if strings.Contains(err.Error(), "user:secret") {
-				t.Fatal("configuration error disclosed deployment credentials")
-			}
+			requireNoCredentials(t, err, test.credentials...)
 		})
 	}
 }

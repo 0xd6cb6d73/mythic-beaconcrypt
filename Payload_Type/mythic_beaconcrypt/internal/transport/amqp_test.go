@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -248,8 +249,50 @@ func TestSDKConfigurationPreservesReservedCredentialsAndIPv6(t *testing.T) {
 	if !reflect.DeepEqual(parsed, want) || config.CustomRPCTimeout != operationTimeout {
 		t.Fatal("SDK URL interpolation changed broker credentials, address, or virtual host")
 	}
-	if err := configureSDK("amqps://user:password@host/vhost"); err == nil {
+	err = configureSDK("amqps://tls-user:tls-secret@host/vhost")
+	if err == nil {
 		t.Fatal("SDK silently downgraded unsupported TLS URL")
+	}
+	requireNoCredentials(t, err, "tls-user", "tls-secret")
+}
+
+// requireNoCredentials fails if err names any of the credentials, as written
+// or URL-escaped.
+func requireNoCredentials(t *testing.T, err error, credentials ...string) {
+	t.Helper()
+	for _, credential := range credentials {
+		for _, form := range []string{credential, url.QueryEscape(credential), url.PathEscape(credential)} {
+			if strings.Contains(err.Error(), form) {
+				t.Fatalf("SDK configuration error discloses %q: %v", credential, err)
+			}
+		}
+	}
+}
+
+// Each case asserts on the credentials its own address carries. The URL
+// parsers' errors quote the whole URL, so none may be passed on.
+func TestSDKConfigurationRejectsAddressesWithoutDisclosingCredentials(t *testing.T) {
+	previous := sdkconfig.MythicConfig
+	t.Cleanup(func() { sdkconfig.MythicConfig = previous })
+	for name, test := range map[string]struct {
+		address     string
+		credentials []string
+	}{
+		"AMQPS":                        {"amqps://amqps-user:amqps-secret@host/vhost", []string{"amqps-user", "amqps-secret"}},
+		"another scheme":               {"http://scheme-user:scheme-secret@host/vhost", []string{"scheme-user", "scheme-secret"}},
+		"whitespace":                   {"amqp://space-user:space secret@host/vhost", []string{"space-user", "space secret"}},
+		"port out of range":            {"amqp://port-user:port-secret@host:99999999999/vhost", []string{"port-user", "port-secret"}},
+		"unescaped IPv6 zone":          {"amqp://zone-user:zone-secret@[fe80::1%eth0]:5672/vhost", []string{"zone-user", "zone-secret"}},
+		"IPv6 zone the SDK cannot use": {"amqp://zone-user:zone%2Fsecret@[fe80::1%25eth%200]:5672/vhost", []string{"zone-user", "zone/secret"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sdkconfig.MythicConfig = previous
+			err := configureSDK(test.address)
+			if err == nil {
+				t.Fatal("invalid SDK address accepted")
+			}
+			requireNoCredentials(t, err, test.credentials...)
+		})
 	}
 }
 
