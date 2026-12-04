@@ -43,9 +43,6 @@ jobs:
           --health-retries 12
     steps:
       - uses: actions/checkout@v6
-      - name: Check copied crypto-provider template
-        working-directory: .
-        run: python3 scripts/check-template.py
       - name: Check release automation
         working-directory: .
         run: python3 -m unittest discover -s scripts -p 'test_release.py' -v

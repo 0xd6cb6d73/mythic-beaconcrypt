@@ -4,9 +4,9 @@ An external Beaconcrypt cryptographic provider for Mythic 4.0 beta. Mythic owns 
 
 This repository follows the [ExampleContainers](https://github.com/MythicMeta/ExampleContainers) layout: `config.json` selects the installable service in `Payload_Type/mythic_beaconcrypt`. That directory contains the Go module, Dockerfile, native build scripts, and runtime code. It consumes Beaconcrypt without changing its protocol, Rust implementation, Go bindings, or proof tree, and has no dependency on the Mythic server module or direct PostgreSQL access.
 
-## Starting from the template
+## Code layout
 
-For a new provider, start with the crypto-provider template proposed for ExampleContainers. [`template.json`](template.json) identifies its source repository and exact revision. This implementation copies that template's production scaffold and supplies Beaconcrypt behind its provider interface. The scaffold is ordinary source in this repository; there is no runtime or build dependency on the template repository.
+The generic startup, transport, and storage code began as a copy of the crypto-provider template proposed for ExampleContainers, at commit `0c6589ebc54223708c8ff54b08ce19cf849cfede` of [0xd6cb6d73/ExampleContainers](https://github.com/0xd6cb6d73/ExampleContainers). It has since changed here and is maintained as ordinary source in this repository; there is no runtime or build dependency on the template repository.
 
 | Code under `Payload_Type/mythic_beaconcrypt` | Responsibility |
 | --- | --- |
@@ -16,15 +16,7 @@ For a new provider, start with the crypto-provider template proposed for Example
 | `internal/engine`, `internal/native` | Beaconcrypt row storage over Mythic's storage API, request results, and the native-library adapter |
 | `scripts/build-native.sh`, `scripts/beaconcrypt-releases.txt` | Beaconcrypt's pinned release archives and link preparation |
 
-The copied production files are listed in [`template.json`](template.json), which records their SHA-256 digests and the exact template commit. CI checks that they still match after substituting this repository's Go module path. Provider-specific behavior belongs behind `internal/provider`, rather than in the copied transport or dispatch code. To check the scaffold locally, run:
-
-```sh
-python3 scripts/check-template.py
-# Optionally verify the recorded source against an existing checkout at its pinned commit:
-python3 scripts/check-template.py --source /path/to/ExampleContainers
-```
-
-When deliberately adopting a template update, first copy the changed scaffold with the module path substituted, then run `python3 scripts/check-template.py --record --source /path/to/ExampleContainers` from this repository. The command records only committed source files and checks the local copy before writing the manifest. Review the template commit and manifest change together.
+Provider-specific behavior belongs behind `internal/provider`, rather than in the generic transport or dispatch code.
 
 ## Compatibility
 
