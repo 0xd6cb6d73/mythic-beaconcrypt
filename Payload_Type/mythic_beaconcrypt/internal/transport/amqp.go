@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"sync"
@@ -113,15 +114,26 @@ func configureSDK(address string) error {
 	if len(credentials) != 2 {
 		return errors.New("invalid RabbitMQ SDK credentials")
 	}
-	host := uri.Host
+	// An IPv6 zone is introduced by "%", which a URL host writes as "%25".
+	host := strings.ReplaceAll(uri.Host, "%", "%25")
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		host = "[" + host + "]"
 	}
+	port, vhost := uint(uri.Port), url.PathEscape(uri.Vhost)
+	// The SDK logs the URL it builds, password included, each time it cannot
+	// parse it, and retries forever. Build it here the same way and
+	// refuse an address it would not reproduce exactly. The parser's error
+	// quotes the URL, so it is not passed on.
+	rebuilt, err := amqp.ParseURI(fmt.Sprintf("amqp://%s:%s@%s:%d/%s", credentials[0], credentials[1], host, port, vhost))
+	if err != nil || rebuilt.Scheme != uri.Scheme || rebuilt.Host != uri.Host || rebuilt.Port != uri.Port ||
+		rebuilt.Username != uri.Username || rebuilt.Password != uri.Password || rebuilt.Vhost != uri.Vhost {
+		return errors.New("the MythicContainer SDK cannot represent this RabbitMQ address exactly")
+	}
 	sdkconfig.MythicConfig.RabbitmqHost = host
-	sdkconfig.MythicConfig.RabbitmqPort = uint(uri.Port)
+	sdkconfig.MythicConfig.RabbitmqPort = port
 	sdkconfig.MythicConfig.RabbitmqUser = credentials[0]
 	sdkconfig.MythicConfig.RabbitmqPassword = credentials[1]
-	sdkconfig.MythicConfig.RabbitmqVHost = url.PathEscape(uri.Vhost)
+	sdkconfig.MythicConfig.RabbitmqVHost = vhost
 	sdkconfig.MythicConfig.CustomRPCTimeout = operationTimeout
 	return nil
 }

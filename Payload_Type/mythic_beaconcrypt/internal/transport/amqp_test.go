@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,6 +250,49 @@ func TestSDKConfigurationPreservesReservedCredentialsAndIPv6(t *testing.T) {
 	}
 	if err := configureSDK("amqps://user:password@host/vhost"); err == nil {
 		t.Fatal("SDK silently downgraded unsupported TLS URL")
+	}
+}
+
+// sdkURL builds the URL MythicContainer's GetConnection dials from its
+// configuration.
+func sdkURL(config sdkconfig.Config) string {
+	return fmt.Sprintf("amqp://%s:%s@%s:%d/%s", config.RabbitmqUser, config.RabbitmqPassword, config.RabbitmqHost, config.RabbitmqPort, config.RabbitmqVHost)
+}
+
+// The SDK rebuilds the broker URL from its configuration and logs it,
+// password included, whenever it cannot parse it. A link-local IPv6
+// address with a zone must reach the SDK as a URL that parses to the same
+// broker, and an address the SDK cannot reproduce is refused before the SDK
+// sees it, with an error that names no credentials.
+func TestSDKConfigurationPassesZonedIPv6OrRefusesItWithoutCredentials(t *testing.T) {
+	previous := sdkconfig.MythicConfig
+	t.Cleanup(func() { sdkconfig.MythicConfig = previous })
+	zoned := "amqp://zone-user:zone%40pass@[fe80::1%25eth0]:5672/vhost"
+	if err := configureSDK(zoned); err != nil {
+		t.Fatalf("zoned IPv6 address refused: %v", err)
+	}
+	parsed, err := amqp.ParseURI(sdkURL(sdkconfig.MythicConfig))
+	if err != nil {
+		t.Fatal("the SDK cannot parse the URL it will build for a zoned IPv6 address")
+	}
+	want, _ := amqp.ParseURI(zoned)
+	if !reflect.DeepEqual(parsed, want) || parsed.Host != "fe80::1%eth0" {
+		t.Fatalf("the SDK would connect to %q:%d, want %q:%d", parsed.Host, parsed.Port, want.Host, want.Port)
+	}
+
+	// The zone "eth 0" is valid in a URL but the SDK's URL cannot carry it.
+	sdkconfig.MythicConfig = previous
+	err = configureSDK("amqp://space-user:space%2Fsecret@[fe80::1%25eth%200]:5672/vhost")
+	if err == nil {
+		t.Fatal("an address the SDK cannot reproduce was passed to it")
+	}
+	for _, credential := range []string{"space-user", "space/secret", "space%2Fsecret"} {
+		if strings.Contains(err.Error(), credential) {
+			t.Fatalf("refusal disclosed %q: %v", credential, err)
+		}
+	}
+	if !reflect.DeepEqual(sdkconfig.MythicConfig, previous) {
+		t.Fatal("a refused address reached the SDK configuration")
 	}
 }
 

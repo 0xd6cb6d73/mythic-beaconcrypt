@@ -170,7 +170,7 @@ The request context exists only while the crypto request is in flight. Tokens
 are excluded from durable request digests, rows, and retained results. The
 provider does not retain operator credentials from container startup messages.
 
-Set `RABBITMQ_URL` to the Mythic AMQP URL, or supply `RABBITMQ_PASSWORD` with optional `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, and `RABBITMQ_VHOST`. Defaults match the container SDK: `mythic_rabbitmq:5672`, user `mythic_user`, vhost `mythic_vhost`. The pinned SDK only supports AMQP; AMQPS is rejected. Broker confidentiality therefore requires a protected network or an external secure tunnel. Avoid printing credential-bearing environment values.
+Set `RABBITMQ_URL` to the Mythic AMQP URL, or supply `RABBITMQ_PASSWORD` with optional `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, and `RABBITMQ_VHOST`. Defaults match the container SDK: `mythic_rabbitmq:5672`, user `mythic_user`, vhost `mythic_vhost`. The pinned SDK only supports AMQP; AMQPS is rejected. A link-local IPv6 host may carry a zone, written `[fe80::1%25eth0]` in the URL. The SDK rebuilds the URL from its parts and logs it, password included, when it cannot parse it, so an address it would not reproduce exactly is refused at startup with an error that does not repeat it. Broker confidentiality therefore requires a protected network or an external secure tunnel. Avoid printing credential-bearing environment values.
 
 Start the service without a separate initialization command:
 
