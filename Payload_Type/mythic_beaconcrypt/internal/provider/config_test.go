@@ -42,6 +42,29 @@ func TestLoadConfigAcceptsMythicsMinimumRetention(t *testing.T) {
 	}
 }
 
+// Mythic's retention job reads the advertised retention as a 32-bit integer;
+// a larger value makes it fail and prune nothing for any provider.
+func TestLoadConfigRefusesRetentionAboveMythicsIntegerRange(t *testing.T) {
+	for _, value := range []string{"2147483648", "4294967296", "9223372036854775807", "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			configEnvironment(t)
+			t.Setenv("BEACONCRYPT_RESULT_RETENTION_SECONDS", value)
+			if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "2147483647") {
+				t.Fatalf("retention %s: %v, want a refusal naming the limit", value, err)
+			}
+		})
+	}
+	configEnvironment(t)
+	t.Setenv("BEACONCRYPT_RESULT_RETENTION_SECONDS", "2147483647")
+	config, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := config.Service.Capabilities.ResultRetentionSeconds; got != 2147483647 {
+		t.Fatalf("advertised retention %d, want 2147483647", got)
+	}
+}
+
 func TestLoadConfigEscapesBrokerCredentialsAndVirtualHost(t *testing.T) {
 	configEnvironment(t)
 	t.Setenv("RABBITMQ_URL", "")
