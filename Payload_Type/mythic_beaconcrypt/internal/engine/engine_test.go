@@ -581,6 +581,10 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 
 	// Hold the operation inside one request's commit.
 	entered, proceed := make(chan struct{}), make(chan struct{})
+	var proceedOnce sync.Once
+	release := func() { proceedOnce.Do(func() { close(proceed) }) }
+	// Released before the engine closes, which waits for the held request.
+	t.Cleanup(release)
 	var holding atomic.Bool
 	store.BeforeCommit = func(wire.CommitRequest) {
 		if holding.CompareAndSwap(false, true) {
@@ -594,9 +598,12 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	}()
 	<-entered
 
-	// A queued request gives up after half its budget, leaves the other half
-	// unused, and touches neither storage nor the session.
-	const budget = 2 * time.Second
+	// A queued request gives up after its admission limit, leaves the rest of
+	// its budget unused, and touches neither storage nor the session. With
+	// BEACONCRYPT_RPC_TIMEOUT's default budget the limit is maxAdmissionWait,
+	// not half the budget, so the refusal reaches Mythic well within the 10
+	// seconds it waits for each reply.
+	const budget = 20 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	queued := sessionRequest(wire.Seal, session, []byte("queued"))
@@ -607,7 +614,7 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	if err := response.Validate(queued); !errors.Is(err, response.Error) {
 		t.Fatalf("refusal is not a valid correlated failure: %v", err)
 	}
-	if waited < budget/admissionShare || ctx.Err() != nil {
+	if waited < maxAdmissionWait || waited > maxAdmissionWait+time.Second || ctx.Err() != nil {
 		t.Fatalf("refused after %s of a %s budget (context: %v)", waited, budget, ctx.Err())
 	}
 	if after := store.Stats(); after != before {
@@ -620,12 +627,29 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	// Another operation is not delayed.
 	begin(t, e, other)
 
-	close(proceed)
+	release()
 	if response := <-held; !response.Success {
 		t.Fatalf("held request failed: %+v", response.Error)
 	}
 	// The refused request had no effect, so sending it again runs it once.
 	mustHandle(t, e, queued)
+}
+
+// A request waits for half of the time it has left, and never so long that
+// Mythic, which waits 10 seconds for each reply, would miss its refusal.
+func TestAdmissionWaitIsHalfTheBudgetAndAtMostFiveSeconds(t *testing.T) {
+	for remaining, want := range map[time.Duration]time.Duration{
+		time.Second:      500 * time.Millisecond,
+		2 * time.Second:  time.Second,
+		8 * time.Second:  4 * time.Second,
+		10 * time.Second: 5 * time.Second,
+		20 * time.Second: 5 * time.Second,
+		30 * time.Second: 5 * time.Second,
+	} {
+		if got := admissionWait(remaining); got != want {
+			t.Errorf("admission wait with %s left is %s, want %s", remaining, got, want)
+		}
+	}
 }
 
 // storageHold stops a request at its first storage call until release is

@@ -43,6 +43,10 @@ const (
 	// waiting for its operation. The rest is kept for the request's own
 	// storage calls and native step.
 	admissionShare = 2
+	// maxAdmissionWait caps that wait. Mythic waits 10 seconds for each reply
+	// and then sends the request again, so a refusal must reach it well inside
+	// that time to be seen at all.
+	maxAdmissionWait = 5 * time.Second
 	// MaxWaitingRequests bounds the requests waiting for busy operations,
 	// across all operations. A waiting request holds one of the transport's
 	// concurrent workers, so this is half of them: backlogs can never hold
@@ -210,15 +214,15 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 // operation at once. For a busy one it waits, if one of the places to wait is
 // free (see MaxWaitingRequests), and is refused at once otherwise. A request
 // with a deadline waits for at most 1/admissionShare of the time it has left
-// on arrival and is refused after that, so an admitted request always keeps
-// the rest of its budget for its own work. A request that started its storage
-// calls with almost no time left would run into the transport's timeout,
-// which ends the process for every operation.
+// on arrival, and never more than maxAdmissionWait, and is refused after
+// that. An admitted request therefore keeps the rest of its budget for its own
+// work: one that started its storage calls with almost no time left would run
+// into the transport's timeout, which ends the process for every operation.
 func (e *Engine) admit(ctx context.Context, op *operation) bool {
 	wait := ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
-		wait, cancel = context.WithDeadline(ctx, time.Now().Add(time.Until(deadline)/admissionShare))
+		wait, cancel = context.WithDeadline(ctx, time.Now().Add(admissionWait(time.Until(deadline))))
 		defer cancel()
 	}
 	if wait.Err() != nil {
@@ -239,6 +243,12 @@ func (e *Engine) admit(ctx context.Context, op *operation) bool {
 	case <-wait.Done():
 		return false
 	}
+}
+
+// admissionWait is how long a request with remaining time left may wait for
+// its operation.
+func admissionWait(remaining time.Duration) time.Duration {
+	return min(remaining/admissionShare, maxAdmissionWait)
 }
 
 // startWaiting takes a place to wait for op, if one is free.
