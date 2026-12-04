@@ -12,7 +12,6 @@ For a new provider, start with the crypto-provider template proposed for Example
 | --- | --- |
 | `main.go`, `internal/service` | Generic startup, provider registration, and RPC dispatch |
 | `internal/transport`, `internal/storage/client.go` | Generic SDK/AMQP integration and Mythic storage calls |
-| `internal/wire` | Mythic's versioned provider and storage message contracts |
 | `internal/provider` | Beaconcrypt settings and construction of the protocol engine |
 | `internal/engine`, `internal/native` | Beaconcrypt row storage over Mythic's storage API, request results, and the native-library adapter |
 | `scripts/build-native.sh`, `scripts/beaconcrypt-releases.txt` | Beaconcrypt's pinned release archives and link preparation |
@@ -31,14 +30,14 @@ When deliberately adopting a template update, first copy the changed scaffold wi
 
 - Mythic's generic crypto-provider API v1 on `crypto-shim`, using plain JSON RPC and ordinary Mythic authorization-context headers, with the storage RPC's atomic multi-row `commit`.
 - Mythic `crypto-shim` with request-scoped container identity. Storage uses Mythic's standard serial RPC dispatch.
-- MythicContainer's [`Mythic-v4.0.0` branch](https://github.com/MythicMeta/MythicContainer/tree/Mythic-v4.0.0), reviewed at `a4c7e05f17b02e86820cc92ca425095bbe3b19be`; consuming-container wire version `v1.5.0`.
+- MythicContainer's [`crypto-provider` branch](https://github.com/0xd6cb6d73/MythicContainer/tree/crypto-provider) at `89752e5de4928807e846651b3fa48dc9e2240338`, which adds the external crypto provider contract to the [`Mythic-v4.0.0` branch](https://github.com/MythicMeta/MythicContainer/tree/Mythic-v4.0.0); consuming-container wire version `v1.5.0`.
 - Beaconcrypt `v0.7.4`, Go module `github.com/0xd6cb6d73/beaconcrypt/go` at tag commit `89b717efccea8dd0da07b5a244e69ef5652a6b7d`, pinned in `go.mod` and the matching native archive.
 
 Beaconcrypt v0.7.4 provides the Go binding at the `/go` module path and requires a server ML-DSA-65 signature on registration responses. Registration uses CBOR wire version 3 and data frames use wire version 1. This provider uses the library's per-peer row storage (`RowServer`), whose rows use format version 2, with the native CGO backend and verified Linux release archives.
 
 Mythic carries opaque provider bytes through its generic API, framing, and storage schema. The provider admits Beaconcrypt's fixed, inclusive 32 MiB limit on complete encoded frames. Application data must leave room for authentication and CBOR framing; the native library rejects an oversized outgoing frame before advancing its ratchet.
 
-The Go module pins MythicContainer `v1.7.0-rc5`, which resolves to the reviewed branch commit. The SDK does not yet have a crypto service registry or typed storage helpers. The provider registers custom context-aware SDK queues, starts them with `rabbitmq.Initialize` / `rabbitmq.StartServices`, and uses the SDK RPC API for sync and storage calls. The local adapter supplies the crypto messages and terminal failure handling around those APIs. The business RPC consumer uses bounded concurrent workers on the SDK-owned connection; lifecycle queues and outbound calls keep the SDK APIs. It does not modify or fork the SDK. `internal/wire` carries the versioned Mythic-owned contract types. Fixed AMQP, HTTP/2, and gRPC dependency versions override older transitive versions from the SDK.
+The Go module requires MythicContainer `v1.7.0-rc5` and replaces it with the `crypto-provider` commit above. Its `cryptoproviderstructs` package, imported as `wire`, carries the versioned provider and storage message contracts. The SDK does not yet have a crypto service registry or typed storage helpers. The provider registers custom context-aware SDK queues, starts them with `rabbitmq.Initialize` / `rabbitmq.StartServices`, and uses the SDK RPC API for sync and storage calls. The local adapter supplies the crypto messages and terminal failure handling around those APIs. The business RPC consumer uses bounded concurrent workers on the SDK-owned connection; lifecycle queues and outbound calls keep the SDK APIs. Fixed AMQP, HTTP/2, and gRPC dependency versions override older transitive versions from the SDK.
 
 ## Build and development
 

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/storage"
-	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
+	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	sdk "github.com/MythicMeta/MythicContainer/rabbitmq"
 	"github.com/google/uuid"
 )
@@ -164,7 +164,7 @@ func TestSyncUsesV4ContainerWireAndConfiguredMetadata(t *testing.T) {
 func TestSyncRejectsFailureWithoutRetry(t *testing.T) {
 	for _, reply := range []string{`{"success":false,"error":"unsupported container"}`, `not JSON`, `{}`} {
 		calls := 0
-		err := Sync(context.Background(), callerFunc(func(context.Context, string, []byte) ([]byte, error) { calls++; return []byte(reply), nil }), Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: 60}})
+		err := Sync(context.Background(), callerFunc(func(context.Context, string, []byte) ([]byte, error) { calls++; return []byte(reply), nil }), Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: wire.MinResultRetentionSeconds}})
 		if err == nil || calls != 1 {
 			t.Fatalf("failed sync accepted or repeated: %v calls=%d", err, calls)
 		}
@@ -172,7 +172,7 @@ func TestSyncRejectsFailureWithoutRetry(t *testing.T) {
 }
 
 func TestSyncRejectsInvalidAdvertisementBeforePublishing(t *testing.T) {
-	valid := Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: 60}}
+	valid := Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: wire.MinResultRetentionSeconds}}
 	for _, change := range []func(*Config){
 		func(config *Config) { config.Name = "bad:name" },
 		func(config *Config) { config.Capabilities.APIVersion = 0 },

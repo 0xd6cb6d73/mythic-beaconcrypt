@@ -9,7 +9,7 @@ import (
 	"fmt"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/transport"
-	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
+	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	"github.com/google/uuid"
 )
 

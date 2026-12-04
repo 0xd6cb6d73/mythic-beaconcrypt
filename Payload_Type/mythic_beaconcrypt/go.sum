@@ -1,7 +1,7 @@
+github.com/0xd6cb6d73/MythicContainer v1.7.0-rc5.0.20261204094007-89752e5de492 h1:mQ5B1umbnf7tIRH9zZBhRc8Ey+x5Q8CquKpST8GUTjc=
+github.com/0xd6cb6d73/MythicContainer v1.7.0-rc5.0.20261204094007-89752e5de492/go.mod h1:bHB40wZf9txJKNc2x5H5g+3CJ2NCJlT9t5zCZBbVXYE=
 github.com/0xd6cb6d73/beaconcrypt/go v0.7.4 h1:TJSA3FT1KtpE+vGC9INgED/SRH6ys9Q0krLWECij0MA=
 github.com/0xd6cb6d73/beaconcrypt/go v0.7.4/go.mod h1:8kQOO6OcC6w8pX17WEdx0qmvKWMKbTRCxZ3K1ALU5eU=
-github.com/MythicMeta/MythicContainer v1.7.0-rc5 h1:2oUOdfHGZ7+1+mSWi5p4fowTiajbYzcpY3HDikkaDEg=
-github.com/MythicMeta/MythicContainer v1.7.0-rc5/go.mod h1:bHB40wZf9txJKNc2x5H5g+3CJ2NCJlT9t5zCZBbVXYE=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/coreos/go-systemd/v22 v22.5.0/go.mod h1:Y58oyj3AT4RCenI/lSvhwexgC+NSVTIJ3seZv2GcEnc=

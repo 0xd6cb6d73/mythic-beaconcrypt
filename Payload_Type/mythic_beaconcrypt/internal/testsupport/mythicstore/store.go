@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
+	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
 // ErrLostAcknowledgement is returned for a commit that was applied but whose

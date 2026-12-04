@@ -8,7 +8,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
+	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
 type Config struct {

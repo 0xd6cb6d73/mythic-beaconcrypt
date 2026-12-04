@@ -19,7 +19,7 @@ import (
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/storage"
 	testbroker "github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/broker"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
-	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
+	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	"github.com/MythicMeta/MythicContainer/rabbitmq"
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
