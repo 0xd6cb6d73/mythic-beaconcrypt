@@ -6,11 +6,9 @@ if [[ ! -f "$project_root/.build/native-target/release/libbeaconcrypt.a" ]]; the
     exit 1
 fi
 cd "$project_root"
-module_version=$(go list -m -f '{{.Version}}' github.com/0xd6cb6d73/beaconcrypt/go)
-if [[ ! -f "$project_root/.build/native-target/module-version" ]] || [[ $(cat "$project_root/.build/native-target/module-version") != "$module_version" ]]; then
-    printf '%s\n' 'Native dependency changed; run ./scripts/build-native.sh.' >&2
-    exit 1
-fi
+# Every binary links this archive: accept only the pinned release's bytes for
+# this host, found through the same manifest lookup that downloads them.
+"$project_root/scripts/build-native.sh" --verify
 export CGO_ENABLED=1
 export CGO_LDFLAGS="-L$project_root/.build/native-target/release ${CGO_LDFLAGS:-}"
 exec go "$@"
