@@ -627,3 +627,138 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	// The refused request had no effect, so sending it again runs it once.
 	mustHandle(t, e, queued)
 }
+
+// storageHold stops a request at its first storage call until release is
+// closed, so the request holds its operation meanwhile.
+type storageHold struct {
+	entered, release chan struct{}
+	once, freed      sync.Once
+}
+
+func (h *storageHold) free() { h.freed.Do(func() { close(h.release) }) }
+
+type storageHoldKey struct{}
+
+func newStorageHold() *storageHold {
+	return &storageHold{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+// holdInStorage makes store stop each request whose context carries a
+// storageHold. Call it after creating the engine: the holds are freed before
+// the engine closes, which waits for every held operation.
+func holdInStorage(t *testing.T, store *mythicstore.Store, holds ...*storageHold) {
+	t.Cleanup(func() {
+		for _, hold := range holds {
+			hold.free()
+		}
+	})
+	store.CheckContext = func(ctx context.Context) error {
+		if hold, ok := ctx.Value(storageHoldKey{}).(*storageHold); ok {
+			hold.once.Do(func() { close(hold.entered) })
+			<-hold.release
+		}
+		return nil
+	}
+}
+
+func awaitWaiting(t *testing.T, e *Engine, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.mu.Lock()
+		waiting := e.waiting
+		e.mu.Unlock()
+		if waiting == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests waiting, want %d", waiting, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Each waiting request holds a transport worker, so backlogs wait only within
+// MaxWaitingRequests and the excess is refused at once. A request for an
+// operation that is not busy needs no place to wait.
+func TestBusyOperationsWaitOnlyWithinTheirPlaces(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	// Operations 1, 2 and 3 each run one request that stays inside its first
+	// storage call.
+	holds := []*storageHold{newStorageHold(), newStorageHold(), newStorageHold()}
+	holdInStorage(t, store, holds...)
+	holders := make(chan wire.Response, len(holds))
+	for i, hold := range holds {
+		operation := i + 1
+		go func() {
+			holders <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, hold), testRequest(wire.PrepareProfile, operation))
+		}()
+		<-hold.entered
+	}
+	results := make(chan wire.Response, 2*MaxWaitingRequests)
+	send := func(operation, count int) {
+		for range count {
+			go func() {
+				// BEACONCRYPT_RPC_TIMEOUT's default budget.
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				results <- e.Handle(ctx, testRequest(wire.PrepareProfile, operation))
+			}()
+		}
+	}
+	refusedAtOnce := func(count int) {
+		t.Helper()
+		for range count {
+			select {
+			case response := <-results:
+				requireFailure(t, response, "busy", wire.OutcomeUnresolved)
+			case <-time.After(2 * time.Second):
+				t.Fatal("a request with no place to wait was not refused at once")
+			}
+		}
+	}
+
+	// Operation 1's backlog takes its own places; the rest is refused.
+	send(1, maxWaitingPerOperation+2)
+	refusedAtOnce(2)
+	awaitWaiting(t, e, maxWaitingPerOperation)
+	// Operation 2's backlog takes the remaining places.
+	send(2, maxWaitingPerOperation)
+	awaitWaiting(t, e, MaxWaitingRequests)
+	// Operation 3 has no waiting request, but no place is free.
+	send(3, 1)
+	refusedAtOnce(1)
+	// An operation that is not busy is served at once.
+	start := time.Now()
+	mustHandle(t, e, testRequest(wire.PrepareProfile, 4))
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("an idle operation waited %s behind busy ones", elapsed)
+	}
+	select {
+	case response := <-results:
+		t.Fatalf("a waiting request finished while its operation was held: %+v", response.Error)
+	default:
+	}
+
+	for _, hold := range holds {
+		hold.free()
+	}
+	for range holds {
+		if response := <-holders; !response.Success {
+			t.Fatalf("held request failed: %+v", response.Error)
+		}
+	}
+	// Every request that waited is served once its operation is free.
+	for range MaxWaitingRequests {
+		select {
+		case response := <-results:
+			if !response.Success {
+				t.Fatalf("waiting request failed: %+v", response.Error)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a waiting request was not served after its operation became free")
+		}
+	}
+	awaitWaiting(t, e, 0)
+}

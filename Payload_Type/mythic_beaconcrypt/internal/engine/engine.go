@@ -43,6 +43,15 @@ const (
 	// waiting for its operation. The rest is kept for the request's own
 	// storage calls and native step.
 	admissionShare = 2
+	// MaxWaitingRequests bounds the requests waiting for busy operations,
+	// across all operations. A waiting request holds one of the transport's
+	// concurrent workers, so this is half of them: backlogs can never hold
+	// every worker, and a request for an operation that is not busy is served
+	// at once.
+	MaxWaitingRequests = 16
+	// maxWaitingPerOperation bounds the requests waiting for one operation,
+	// so a single backlog takes at most half of the places to wait.
+	maxWaitingPerOperation = MaxWaitingRequests / 2
 )
 
 // errRejected aborts a transaction whose request the engine refuses; the
@@ -69,11 +78,15 @@ type Engine struct {
 	store      Store
 	operations map[int]*operation
 	closed     bool
+	// waiting counts the requests waiting for any operation.
+	waiting int
 }
 
 type operation struct {
 	// gate holds one token while a request owns the operation.
-	gate       chan struct{}
+	gate chan struct{}
+	// waiting counts the requests waiting for the gate. Engine.mu guards it.
+	waiting    int
 	id         int
 	lineage    [32]byte
 	rows       *rowAdapter
@@ -175,7 +188,7 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	if op == nil {
 		return failure(request, "owner_unavailable", "provider is closed", wire.OutcomeUnresolved)
 	}
-	if !op.admit(ctx) {
+	if !e.admit(ctx, op) {
 		// Nothing ran, but the condition is transient: Mythic keeps a reply it
 		// could not seal and sends the same request again.
 		return failure(request, "busy", "operation is serving other requests; this request had no effect", wire.OutcomeUnresolved)
@@ -193,13 +206,15 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	return failure(request, "invalid_input", "unsupported operation", wire.OutcomeRejected)
 }
 
-// admit takes the operation for one request. A request with a deadline waits
-// for at most 1/admissionShare of the time it has left on arrival and is
-// refused after that, so an admitted request always keeps the rest of its
-// budget for its own work. A request that started its storage calls with
-// almost no time left would run into the transport's timeout, which ends the
-// process for every operation.
-func (op *operation) admit(ctx context.Context) bool {
+// admit takes the operation for one request. A request takes a free
+// operation at once. For a busy one it waits, if one of the places to wait is
+// free (see MaxWaitingRequests), and is refused at once otherwise. A request
+// with a deadline waits for at most 1/admissionShare of the time it has left
+// on arrival and is refused after that, so an admitted request always keeps
+// the rest of its budget for its own work. A request that started its storage
+// calls with almost no time left would run into the transport's timeout,
+// which ends the process for every operation.
+func (e *Engine) admit(ctx context.Context, op *operation) bool {
 	wait := ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
@@ -212,9 +227,37 @@ func (op *operation) admit(ctx context.Context) bool {
 	select {
 	case op.gate <- struct{}{}:
 		return true
+	default:
+	}
+	if !e.startWaiting(op) {
+		return false
+	}
+	defer e.stopWaiting(op)
+	select {
+	case op.gate <- struct{}{}:
+		return true
 	case <-wait.Done():
 		return false
 	}
+}
+
+// startWaiting takes a place to wait for op, if one is free.
+func (e *Engine) startWaiting(op *operation) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.waiting >= MaxWaitingRequests || op.waiting >= maxWaitingPerOperation {
+		return false
+	}
+	e.waiting++
+	op.waiting++
+	return true
+}
+
+func (e *Engine) stopWaiting(op *operation) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.waiting--
+	op.waiting--
 }
 
 func (op *operation) release() { <-op.gate }

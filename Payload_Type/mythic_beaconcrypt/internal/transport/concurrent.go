@@ -11,7 +11,10 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-const concurrentRPCWorkers = 32
+// ConcurrentRPCWorkers is the number of business requests served at once.
+// A backend whose requests can wait for each other must leave some of them
+// free, or one backlog delays every other request in the queue.
+const ConcurrentRPCWorkers = 32
 
 type concurrentRPC struct {
 	ctx     context.Context
@@ -56,7 +59,7 @@ func (b *Broker) startConcurrentRPC(registration concurrentRPC) error {
 	if err = ch.QueueBind(registration.route, registration.route, Exchange, false, nil); err != nil {
 		return err
 	}
-	if err = ch.Qos(concurrentRPCWorkers, 0, false); err != nil {
+	if err = ch.Qos(ConcurrentRPCWorkers, 0, false); err != nil {
 		return err
 	}
 	if err = ch.Confirm(false); err != nil {
@@ -97,7 +100,7 @@ func (b *Broker) startConcurrentRPC(registration concurrentRPC) error {
 		}
 		return confirmation.WaitContext(ctx)
 	}
-	for range concurrentRPCWorkers {
+	for range ConcurrentRPCWorkers {
 		go func() {
 			for {
 				select {
