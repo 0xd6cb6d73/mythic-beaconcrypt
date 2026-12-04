@@ -74,7 +74,9 @@ func isBeaconcryptScheme(scheme string) bool { return scheme == Scheme }
 // derives from the namespace, the server key ID and the operation ID; there is
 // no index record. Requests within an operation run one at a time and wait
 // for each other only within their admission budget (see admit); operations
-// run independently. Callers must authenticate requests before Handle.
+// run independently. Callers must check that a request's authorization
+// context is the one its delivery carries; Mythic validates that context when
+// a storage call presents it, and every successful request makes one.
 type Engine struct {
 	mu         sync.Mutex
 	config     Config
@@ -89,8 +91,10 @@ type Engine struct {
 type operation struct {
 	// gate holds one token while a request owns the operation.
 	gate chan struct{}
-	// waiting counts the requests waiting for the gate. Engine.mu guards it.
+	// waiting counts the requests waiting for the gate, and refs the requests
+	// holding or waiting for it. Engine.mu guards both.
 	waiting    int
+	refs       int
 	id         int
 	lineage    [32]byte
 	rows       *rowAdapter
@@ -152,7 +156,11 @@ func failure(request wire.Request, code, message, outcome string) wire.Response 
 	return response
 }
 
-func (e *Engine) operation(id int) *operation {
+// enter returns the operation's entry for one request, adding it if needed.
+// The entry stays while any request holds or waits for it, and after that only
+// if its server is open. A request that opened nothing, for example because
+// storage refused its authorization context, leaves nothing behind.
+func (e *Engine) enter(id int) *operation {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -163,7 +171,20 @@ func (e *Engine) operation(id int) *operation {
 		op = &operation{gate: make(chan struct{}, 1), id: id, lineage: Lineage(e.config.Namespace, e.config.ServerKID, id), rows: newRowAdapter(e.store, e.config.Namespace)}
 		e.operations[id] = op
 	}
+	op.refs++
 	return op
+}
+
+// leave ends a request's use of op, after it released the gate.
+func (e *Engine) leave(op *operation) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	op.refs--
+	// With no request left, none holds the gate and op.server is not
+	// changing. Once the engine is closed, Close owns the servers.
+	if !e.closed && op.refs == 0 && op.server == nil {
+		delete(e.operations, op.id)
+	}
 }
 
 // Handle answers one authenticated provider request. The request's transient
@@ -188,10 +209,11 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 			return failure(request, "invalid_input", "unsupported profile configuration", wire.OutcomeRejected)
 		}
 	}
-	op := e.operation(request.OperationScopeID)
+	op := e.enter(request.OperationScopeID)
 	if op == nil {
 		return failure(request, "owner_unavailable", "provider is closed", wire.OutcomeUnresolved)
 	}
+	defer e.leave(op)
 	if !e.admit(ctx, op) {
 		// Nothing ran, but the condition is transient: Mythic keeps a reply it
 		// could not seal and sends the same request again.
@@ -201,7 +223,7 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	defer op.rows.bind(ctx)()
 	switch request.Method {
 	case wire.PrepareProfile:
-		return e.prepareProfile(op, request)
+		return e.prepareProfile(ctx, op, request)
 	case wire.BeginSession:
 		return e.beginSession(ctx, op, request)
 	case wire.Open, wire.Seal:
@@ -315,10 +337,18 @@ func (e *Engine) ensure(op *operation, create bool) error {
 }
 
 // prepareProfile returns the same material for every profile of an operation,
-// so it keeps no record and saves no result.
-func (e *Engine) prepareProfile(op *operation, request wire.Request) wire.Response {
+// so it keeps no record and saves no result. Opening the server reads its
+// identity row; an open server needs no storage, so the row is loaded anyway,
+// because Mythic authorizes a request only through its storage calls.
+func (e *Engine) prepareProfile(ctx context.Context, op *operation, request wire.Request) wire.Response {
+	opened := op.server != nil
 	if err := e.ensure(op, true); err != nil {
 		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
+	}
+	if opened {
+		if _, err := e.store.Load(ctx, wire.StateKey{Namespace: e.config.Namespace, StateID: op.identityID}); err != nil {
+			return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
+		}
 	}
 	// The material carries the ML-DSA-65 key that beacons pin to
 	// authenticate registration responses.

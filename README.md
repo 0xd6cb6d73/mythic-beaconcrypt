@@ -138,6 +138,7 @@ The provider uses Beaconcrypt's `RowServer`, which keeps one row per peer plus a
 | Registration, completion | the allocator, the new peer's row (absent) | both |
 | Creating an operation's server | identity and allocator (absent) | both |
 | Opening it | identity | nothing |
+| Profile for an open server | identity | nothing |
 
 A store adapter implements the library's `RowStore` over Mythic storage. `Load` calls `load` and records the row's revision, or that it was absent. `Store` buffers, and refuses a row the transaction did not read. `Commit` sends one Mythic `commit` that expects every row read at its recorded revision (or absent), writes the buffered rows, and saves the request's result. `Rollback` discards. A transaction that writes nothing and has no result sends nothing. Storage calls are authorized by the current request's context; the library's callbacks take no context, so the adapter is bound to the request for the duration of each server call.
 
@@ -159,6 +160,11 @@ including request-scoped container authorization. RPC bodies are ordinary JSON.
 Mythic sends its normal transient authorization-context token in the AMQP header;
 the provider forwards that context for storage calls. Mythic binds the context to
 the registered provider and derives storage ownership from that identity.
+Mythic validates the context only when a storage call presents it, so a request
+is answered successfully only once Mythic has accepted one of its storage calls.
+A profile for an operation whose server is already open therefore still loads
+the identity row. A request whose storage calls are refused leaves no record in
+the provider.
 
 The request context exists only while the crypto request is in flight. Tokens
 are excluded from durable request digests, rows, and retained results. The

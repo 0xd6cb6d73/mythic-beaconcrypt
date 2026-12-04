@@ -26,6 +26,36 @@ func (f callerFunc) Call(ctx context.Context, route string, body []byte) ([]byte
 	return f(ctx, route, body)
 }
 
+// mythicStorage returns a storage client answered as Mythic answers a call
+// whose authorization context it accepts (a correlated reply, here not_found)
+// or refuses (an uncorrelated unauthorized failure).
+func mythicStorage(t *testing.T, accept bool) *storage.Client {
+	t.Helper()
+	client, err := storage.New(callerFunc(func(_ context.Context, route string, body []byte) ([]byte, error) {
+		var request struct {
+			APIVersion   int    `json:"api_version"`
+			RequestID    string `json:"request_id"`
+			ProviderName string `json:"provider_name"`
+		}
+		if route != storage.Route || json.Unmarshal(body, &request) != nil {
+			return nil, errors.New("not a storage request")
+		}
+		if !accept {
+			return []byte(`{"success":false,"error":{"code":"unauthorized","message":"invalid crypto storage request or authorization context"}}`), nil
+		}
+		return json.Marshal(map[string]any{"api_version": request.APIVersion, "request_id": request.RequestID, "provider_name": request.ProviderName, "success": false, "error": map[string]string{"code": "not_found", "message": "row is absent"}})
+	}), "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func loadRow(ctx context.Context, store *storage.Client) error {
+	_, err := store.Load(ctx, wire.StateKey{Namespace: "example", StateID: "row"})
+	return err
+}
+
 func TestHandlerRejectsMalformedOrMissingAuthorizationBeforeProcessing(t *testing.T) {
 	for _, name := range []string{"malformed JSON", "missing header", "missing request context", "mismatched context"} {
 		t.Run(name, func(t *testing.T) {
@@ -71,8 +101,13 @@ func TestHandlerPreservesRequestScopeAndAuthorization(t *testing.T) {
 				t.Fatal(err)
 			}
 			calls := 0
+			store := mythicStorage(t, true)
 			handler := NewHandler(processorFunc(func(ctx context.Context, got wire.Request) wire.Response {
 				calls++
+				// Mythic accepts the request's context through a storage call.
+				if err := loadRow(ctx, store); !errors.Is(err, wire.ErrNotFound) {
+					t.Fatalf("storage call: %v", err)
+				}
 				if !reflect.DeepEqual(got, request) {
 					t.Fatalf("request changed: %#v", got)
 				}
@@ -112,6 +147,50 @@ func TestHandlerPreservesRequestScopeAndAuthorization(t *testing.T) {
 				if !errors.As(err, &failure) || failure.Code != "invalid_input" || failure.Outcome != wire.OutcomeRejected {
 					t.Fatalf("failure was not preserved: %v", err)
 				}
+			}
+		})
+	}
+}
+
+// The provider cannot validate a Mythic authorization context itself: Mythic
+// validates it when a storage call presents it. A request none of whose
+// storage calls Mythic accepted is never answered successfully.
+func TestHandlerAnswersSuccessOnlyAfterMythicAcceptsAStorageCall(t *testing.T) {
+	for name, storageCall := range map[string]func(context.Context) error{
+		"no storage call":  nil,
+		"storage refused":  func(ctx context.Context) error { return loadRow(ctx, mythicStorage(t, false)) },
+		"storage accepted": func(ctx context.Context) error { return loadRow(ctx, mythicStorage(t, true)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := wire.Request{APIVersion: wire.APIVersion, RequestID: uuid.NewString(), OperationScopeID: 17, Method: wire.PrepareProfile, Scheme: "example", AuthContext: "mctx_never-issued"}
+			payload, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := NewHandler(processorFunc(func(ctx context.Context, got wire.Request) wire.Response {
+				if storageCall != nil {
+					_ = storageCall(ctx)
+				}
+				// A processor that answers success whatever storage said.
+				return wire.Response{APIVersion: wire.APIVersion, RequestID: got.RequestID, OperationScopeID: got.OperationScopeID, AuthContext: got.AuthContext, Success: true, ProfileRef: "profile", AgentConfig: []byte(`{"public":"material"}`)}
+			}), time.Second)
+			body, err := handler(sdk.NewContextWithAuthToken(context.Background(), request.AuthContext), payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response wire.Response
+			if err = json.Unmarshal(body, &response); err != nil {
+				t.Fatal(err)
+			}
+			if name == "storage accepted" {
+				if err := response.Validate(request); err != nil || !response.Success || len(response.AgentConfig) == 0 {
+					t.Fatalf("accepted request lost its result: %+v %v", response, err)
+				}
+				return
+			}
+			var failure *wire.Failure
+			if err := response.Validate(request); response.Success || !errors.As(err, &failure) || failure.Code != "unauthorized" || failure.Outcome != wire.OutcomeRejected || len(response.AgentConfig) != 0 || response.ProfileRef != "" {
+				t.Fatalf("request without an accepted storage call succeeded: %+v (%v)", response, err)
 			}
 		})
 	}

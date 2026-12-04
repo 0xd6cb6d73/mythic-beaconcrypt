@@ -72,7 +72,9 @@ func Sync(ctx context.Context, caller transport.Caller, config Config) error {
 
 // NewHandler accepts ordinary Mythic JSON RPC with the SDK's transient
 // authorization context. Storage calls inherit that same context; no service
-// credential or startup token is retained.
+// credential or startup token is retained. Mythic validates the context only
+// when a storage call presents it, so a request is answered successfully only
+// if Mythic accepted one of its storage calls.
 func NewHandler(processor Processor, timeout time.Duration) transport.Handler {
 	return func(ctx context.Context, body []byte) ([]byte, error) {
 		if len(body) > transport.MaxBodyBytes {
@@ -88,7 +90,13 @@ func NewHandler(processor Processor, timeout time.Duration) transport.Handler {
 		}
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		return json.Marshal(processor.Handle(ctx, request))
+		ctx, authorized := storage.TrackAuthorization(ctx)
+		response := processor.Handle(ctx, request)
+		if response.Success && !authorized() {
+			response = wire.Response{APIVersion: wire.APIVersion, RequestID: request.RequestID, OperationScopeID: request.OperationScopeID, AuthContext: request.AuthContext,
+				Error: &wire.Failure{Code: "unauthorized", Message: "no storage call authorized this request", Outcome: wire.OutcomeRejected}}
+		}
+		return json.Marshal(response)
 	}
 }
 
