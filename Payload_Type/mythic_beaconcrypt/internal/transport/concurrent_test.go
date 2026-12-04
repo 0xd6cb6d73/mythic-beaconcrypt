@@ -137,3 +137,95 @@ func TestConcurrentRPCOverAMQP(t *testing.T) {
 	default:
 	}
 }
+
+type fakeAcknowledger struct{ acks, nacks, rejects int }
+
+func (a *fakeAcknowledger) Ack(uint64, bool) error        { a.acks++; return nil }
+func (a *fakeAcknowledger) Nack(uint64, bool, bool) error { a.nacks++; return nil }
+func (a *fakeAcknowledger) Reject(uint64, bool) error     { a.rejects++; return nil }
+
+func requireWorkerRunning(t *testing.T, broker *Broker) {
+	t.Helper()
+	broker.mu.Lock()
+	terminal := broker.terminal
+	broker.mu.Unlock()
+	if terminal != nil {
+		t.Fatalf("worker retired: %v", terminal)
+	}
+}
+
+// Any broker client can publish a request without reply_to. It cannot be
+// answered, so it must do nothing and must not retire the worker, which
+// would lose every operation's in-flight requests.
+func TestConcurrentRPCDropsRequestWithoutReplyToBeforeHandling(t *testing.T) {
+	broker, _ := testAdapter(t)
+	handled := 0
+	registration := concurrentRPC{ctx: context.Background(), route: "campaign_rpc", handler: func(context.Context, []byte) ([]byte, error) {
+		handled++
+		return []byte(`{}`), nil
+	}}
+	publish := func(context.Context, amqp.Delivery, bool, []byte) (bool, error) {
+		t.Fatal("reply published for a request without reply_to")
+		return false, nil
+	}
+	ack := &fakeAcknowledger{}
+	delivery := amqp.Delivery{Acknowledger: ack, CorrelationId: "correlation", Body: []byte(`{}`)}
+	if err := broker.handleConcurrentRPC(registration, publish, &sync.Mutex{}, make(chan amqp.Return, 1), delivery); err != nil {
+		t.Fatalf("request without reply_to was a worker failure: %v", err)
+	}
+	if handled != 0 || ack.acks != 1 || ack.nacks+ack.rejects != 0 {
+		t.Fatalf("request without reply_to: handled=%d acknowledgements=%+v", handled, ack)
+	}
+	requireWorkerRunning(t, broker)
+}
+
+// A reply the broker returns as unroutable is lost for its own request only;
+// the next request is answered normally.
+func TestConcurrentRPCUnroutableReplyIsLostForThatRequestOnly(t *testing.T) {
+	broker, _ := testAdapter(t)
+	registration := concurrentRPC{ctx: context.Background(), route: "campaign_rpc", handler: func(_ context.Context, body []byte) ([]byte, error) {
+		return body, nil
+	}}
+	returned := make(chan amqp.Return, 1)
+	var published []string
+	publish := func(_ context.Context, delivery amqp.Delivery, mandatory bool, body []byte) (bool, error) {
+		if !mandatory {
+			t.Fatalf("reply to a queue was not mandatory: %q", delivery.ReplyTo)
+		}
+		published = append(published, string(body))
+		if delivery.ReplyTo == "gone" {
+			// RabbitMQ returns an unroutable mandatory message before
+			// confirming it.
+			returned <- amqp.Return{ReplyCode: amqp.NoRoute, ReplyText: "NO_ROUTE", RoutingKey: delivery.ReplyTo}
+		}
+		return true, nil
+	}
+	publisher := &sync.Mutex{}
+	for _, replyTo := range []string{"gone", "caller"} {
+		ack := &fakeAcknowledger{}
+		body := `{"reply_to":"` + replyTo + `"}`
+		delivery := amqp.Delivery{Acknowledger: ack, ReplyTo: replyTo, CorrelationId: "correlation-" + replyTo, Body: []byte(body)}
+		if err := broker.handleConcurrentRPC(registration, publish, publisher, returned, delivery); err != nil {
+			t.Fatalf("reply to %q was a worker failure: %v", replyTo, err)
+		}
+		if ack.acks != 1 || ack.nacks+ack.rejects != 0 {
+			t.Fatalf("reply to %q: acknowledgements %+v", replyTo, ack)
+		}
+		requireWorkerRunning(t, broker)
+	}
+	if len(published) != 2 || len(returned) != 0 {
+		t.Fatalf("published %q, %d returns left", published, len(returned))
+	}
+}
+
+// A reply the broker refuses to accept is still a broker failure.
+func TestConcurrentRPCUnconfirmedReplyRetiresWorker(t *testing.T) {
+	broker, _ := testAdapter(t)
+	registration := concurrentRPC{ctx: context.Background(), route: "campaign_rpc", handler: func(context.Context, []byte) ([]byte, error) { return []byte(`{}`), nil }}
+	publish := func(context.Context, amqp.Delivery, bool, []byte) (bool, error) { return false, nil }
+	ack := &fakeAcknowledger{}
+	delivery := amqp.Delivery{Acknowledger: ack, ReplyTo: "caller", Body: []byte(`{}`)}
+	if err := broker.handleConcurrentRPC(registration, publish, &sync.Mutex{}, make(chan amqp.Return, 1), delivery); err == nil || ack.acks != 0 {
+		t.Fatalf("negative confirmation accepted: %v, acknowledgements %+v", err, ack)
+	}
+}

@@ -197,7 +197,7 @@ Mythic and its storage RPC handlers must already be running. If using the option
 
 The image contains an empty `.env` beside its binary because SDK initialization requires that file. Provider-specific settings are read from the process environment; copying the repository's `.env.example` alone does not load them.
 
-The service needs one active replica per registered provider. It binds exclusive AMQP consumers before accepting requests, so a duplicate process cannot take requests during startup. Broker loss or an uncertain SDK transport timeout ends the process; the Compose restart policy starts a fresh worker, which opens each operation's server as requests arrive. SDK retries can repeat an identical storage request after an uncertain publish; durable request digests and operation results provide reconciliation.
+The service needs one active replica per registered provider. It binds exclusive AMQP consumers before accepting requests, so a duplicate process cannot take requests during startup. Broker loss or an uncertain SDK transport timeout ends the process; the Compose restart policy starts a fresh worker, which opens each operation's server as requests arrive. A single request cannot end it: one published without `reply_to` is acknowledged and dropped before it runs, and a reply the broker cannot route is lost for that request only; Mythic sends the request again after its reply wait. SDK retries can repeat an identical storage request after an uncertain publish; durable request digests and operation results provide reconciliation.
 
 Select `provider:beaconcrypt:beaconcrypt` in a Mythic crypto parameter. The
 worker advertises one scheme, `beaconcrypt`, which names the server protocol.
