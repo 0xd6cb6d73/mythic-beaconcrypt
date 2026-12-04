@@ -10,7 +10,9 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
@@ -569,4 +571,59 @@ func TestEngineConfiguration(t *testing.T) {
 	if got := fmt.Sprint(e.Capabilities().ResultRetentionSeconds); got != "86400" {
 		t.Fatalf("default retention %s", got)
 	}
+}
+
+func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile, other := prepare(t, e, testOperation), prepare(t, e, testOperation+1)
+	_, session := begin(t, e, profile)
+
+	// Hold the operation inside one request's commit.
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	var holding atomic.Bool
+	store.BeforeCommit = func(wire.CommitRequest) {
+		if holding.CompareAndSwap(false, true) {
+			close(entered)
+			<-proceed
+		}
+	}
+	held := make(chan wire.Response, 1)
+	go func() {
+		held <- e.Handle(context.Background(), sessionRequest(wire.Seal, session, []byte("held")))
+	}()
+	<-entered
+
+	// A queued request gives up after half its budget, leaves the other half
+	// unused, and touches neither storage nor the session.
+	const budget = 2 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	queued := sessionRequest(wire.Seal, session, []byte("queued"))
+	before, start := store.Stats(), time.Now()
+	response := e.Handle(ctx, queued)
+	waited := time.Since(start)
+	requireFailure(t, response, "busy", wire.OutcomeUnresolved)
+	if err := response.Validate(queued); !errors.Is(err, response.Error) {
+		t.Fatalf("refusal is not a valid correlated failure: %v", err)
+	}
+	if waited < budget/admissionShare || ctx.Err() != nil {
+		t.Fatalf("refused after %s of a %s budget (context: %v)", waited, budget, ctx.Err())
+	}
+	if after := store.Stats(); after != before {
+		t.Fatalf("a refused request used storage: %+v, was %+v", after, before)
+	}
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	requireFailure(t, e.Handle(expired, queued), "busy", wire.OutcomeUnresolved)
+
+	// Another operation is not delayed.
+	begin(t, e, other)
+
+	close(proceed)
+	if response := <-held; !response.Success {
+		t.Fatalf("held request failed: %+v", response.Error)
+	}
+	// The refused request had no effect, so sending it again runs it once.
+	mustHandle(t, e, queued)
 }

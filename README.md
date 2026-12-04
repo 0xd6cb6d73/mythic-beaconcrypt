@@ -214,6 +214,8 @@ Profile preparation returns JSON build material as opaque `agent_config` bytes, 
 {"version":2,"server_kid":"0","server_public_key":"<base64 public key>","server_mldsa_public_key":"<base64 ML-DSA-65 public key>"}
 ```
 
+`version` identifies this material together with the wire protocol it belongs to. It changes with every Beaconcrypt release whose agents cannot talk to a provider built on another release. A builder accepts exactly the value it was built for and refuses any other, so a mismatched provider and agent fail at build time instead of at the agent's first check-in.
+
 `server_mldsa_public_key` is the 1,952-byte ML-DSA-65 key that beacons pin beside the identity key to authenticate the registration response; pass both keys to `NewBeacon`.
 
 The material contains no private identity or ratchet state. Builders read it from `provider_config`; the builder's `enc_key` and `dec_key` fields are null.
@@ -230,7 +232,9 @@ Before native decryption, a bounded deterministic CBOR parser checks that the ad
 
 ## Persistence and failure behavior
 
-Requests within one operation are serialized; different operations have separate servers, rows and locks, and the provider's bounded concurrent consumer can serve them in parallel. Mythic's storage RPC consumer keeps its standard serial dispatch, so a slow storage request can delay storage requests of other operations.
+Requests within one operation run one at a time; different operations have separate servers and rows, and the provider's bounded concurrent consumer can serve them in parallel. Mythic's storage RPC consumer keeps its standard serial dispatch, so a slow storage request can delay storage requests of other operations.
+
+That is the provider's admission limit. A request waits for its operation for at most half of `BEACONCRYPT_RPC_TIMEOUT` (10 seconds with the default), which leaves the other half for its own storage calls and native step. A request still waiting after that fails with code `busy` and outcome `unresolved`. It has read no storage and touched no session. Mythic keeps a reply that it could not seal and sends the same seal request when the agent retries, and an agent resends a frame that was not opened, so load beyond what one operation can serve appears as `busy` failures in Mythic's event log and as slower callbacks, not as lost state.
 
 An authenticated request cannot reach another operation's rows. A session's `state_id` must name the row the native step actually reads: a state ID of another session, or of another operation's lineage, is refused and nothing is committed. A saved result is returned only for a request with the same digest, which covers the operation, so one operation never receives another's result.
 
@@ -247,7 +251,7 @@ A rejection that changes nothing, such as a replayed or corrupted frame, an unkn
 
 Registration commits twice: acceptance writes the replay marker, then completion writes the allocator and the new peer's row with the result. A registration interrupted between the two, or whose completion fails, leaves its marker. Its retry, under the same or a new request ID, is refused with the definite `rejected` failure `registration_refused`, and writes nothing; the agent must register again with a fresh registration. When the provider knows acceptance committed but completion did not, it returns `registration_failed`, also `rejected`, without waiting for a retry.
 
-Request idempotency comes from Mythic's storage result journal. Mythic enforces retention: it deletes saved results once they are older than the advertised `result_retention_seconds` (default 86,400, set with `BEACONCRYPT_RESULT_RETENTION_SECONDS`). A request whose result has been deleted is new input. Replayed ciphertext is then refused by the ratchet and a replayed registration by its replay marker, both without a commit; a repeated seal produces a fresh record.
+Request idempotency comes from Mythic's storage result journal. Mythic enforces retention: it deletes saved results once they are older than the advertised `result_retention_seconds` (default 86,400, set with `BEACONCRYPT_RESULT_RETENTION_SECONDS`). The provider refuses to start with a value below 300, because Mythic rejects a registration that advertises less: 300 seconds is the lease of a callback exchange, during which Mythic may repeat a request and needs its saved result. A request whose result has been deleted is new input. Replayed ciphertext is then refused by the ratchet and a replayed registration by its replay marker, both without a commit; a repeated seal produces a fresh record.
 
 The provider does not limit the number of sessions in an operation, and nothing reclaims a session.
 

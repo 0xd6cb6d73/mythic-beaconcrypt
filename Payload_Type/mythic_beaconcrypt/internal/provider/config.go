@@ -13,6 +13,10 @@ import (
 
 const Version = "0.3.0"
 
+// minResultRetentionSeconds is the shortest result_retention_seconds Mythic
+// accepts at registration: the lease of a callback exchange.
+const minResultRetentionSeconds = 300
+
 type Config struct {
 	Service service.Config
 	Engine  engine.Config
@@ -28,8 +32,8 @@ func LoadConfig() (Config, error) {
 		return Config{}, errors.New("invalid BEACONCRYPT_SERVER_KID")
 	}
 	retention, err := strconv.Atoi(env("BEACONCRYPT_RESULT_RETENTION_SECONDS", "86400"))
-	if err != nil || retention <= 0 {
-		return Config{}, errors.New("BEACONCRYPT_RESULT_RETENTION_SECONDS must be a positive integer")
+	if err != nil || retention < minResultRetentionSeconds {
+		return Config{}, errors.New("BEACONCRYPT_RESULT_RETENTION_SECONDS must be an integer of at least 300")
 	}
 	config := Config{Service: runtime, Engine: engine.Config{Namespace: env("BEACONCRYPT_NAMESPACE", "beaconcrypt"), ServerKID: kid, ResultRetentionSeconds: retention}}
 	config.Service.Description = "Beaconcrypt cryptographic provider"

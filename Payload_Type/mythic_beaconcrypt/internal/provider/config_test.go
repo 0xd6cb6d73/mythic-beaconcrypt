@@ -28,6 +28,20 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 }
 
+// Mythic rejects a registration that advertises less than 300 seconds of
+// result retention, so that is the smallest value the provider starts with.
+func TestLoadConfigAcceptsMythicsMinimumRetention(t *testing.T) {
+	configEnvironment(t)
+	t.Setenv("BEACONCRYPT_RESULT_RETENTION_SECONDS", "300")
+	config, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Service.Capabilities.ResultRetentionSeconds != 300 {
+		t.Fatalf("advertised retention %d, want 300", config.Service.Capabilities.ResultRetentionSeconds)
+	}
+}
+
 func TestLoadConfigEscapesBrokerCredentialsAndVirtualHost(t *testing.T) {
 	configEnvironment(t)
 	t.Setenv("RABBITMQ_URL", "")
@@ -53,7 +67,7 @@ func TestLoadConfigEscapesBrokerCredentialsAndVirtualHost(t *testing.T) {
 func TestLoadConfigRejectsInvalidInputWithoutDisclosingSecrets(t *testing.T) {
 	for _, test := range []struct{ name, value string }{
 		{"RABBITMQ_URL", "amqps://user:secret@example.test"},
-		{"BEACONCRYPT_PROVIDER_NAME", "bad:name"}, {"BEACONCRYPT_PROVIDER_NAME", "bad name"}, {"RABBITMQ_URL", "https://user:secret@example.test"}, {"RABBITMQ_URL", "amqp:///missing-host"}, {"BEACONCRYPT_RPC_TIMEOUT", "999ms"}, {"BEACONCRYPT_RPC_TIMEOUT", "31s"}, {"BEACONCRYPT_RPC_TIMEOUT", "6m"}, {"BEACONCRYPT_RPC_TIMEOUT", "invalid"}, {"BEACONCRYPT_SERVER_KID", "-1"}, {"BEACONCRYPT_SERVER_KID", "18446744073709551616"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "invalid"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "0"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "-1"},
+		{"BEACONCRYPT_PROVIDER_NAME", "bad:name"}, {"BEACONCRYPT_PROVIDER_NAME", "bad name"}, {"RABBITMQ_URL", "https://user:secret@example.test"}, {"RABBITMQ_URL", "amqp:///missing-host"}, {"BEACONCRYPT_RPC_TIMEOUT", "999ms"}, {"BEACONCRYPT_RPC_TIMEOUT", "31s"}, {"BEACONCRYPT_RPC_TIMEOUT", "6m"}, {"BEACONCRYPT_RPC_TIMEOUT", "invalid"}, {"BEACONCRYPT_SERVER_KID", "-1"}, {"BEACONCRYPT_SERVER_KID", "18446744073709551616"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "invalid"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "0"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "-1"}, {"BEACONCRYPT_RESULT_RETENTION_SECONDS", "299"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			configEnvironment(t)

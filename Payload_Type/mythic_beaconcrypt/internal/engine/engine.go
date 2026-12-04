@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wire"
 	"github.com/google/uuid"
@@ -33,6 +34,15 @@ const (
 	// commitAttempts bounds how often a message step starts again after its
 	// commit found the session row changed by another writer.
 	commitAttempts = 3
+	// materialVersion identifies the build material and the wire protocol it
+	// belongs to. It changes with every Beaconcrypt release whose agents cannot
+	// talk to this provider, so a builder that checks it refuses a mismatched
+	// pair at build time.
+	materialVersion = 2
+	// admissionShare is the part of a request's time budget it may spend
+	// waiting for its operation. The rest is kept for the request's own
+	// storage calls and native step.
+	admissionShare = 2
 )
 
 // errRejected aborts a transaction whose request the engine refuses; the
@@ -49,8 +59,9 @@ func isBeaconcryptScheme(scheme string) bool { return scheme == Scheme }
 // Engine serves every Mythic operation from its own Beaconcrypt row server.
 // An operation's rows are found again after a restart from its lineage, which
 // derives from the namespace, the server key ID and the operation ID; there is
-// no index record. Requests within an operation are serialized; operations run
-// independently. Callers must authenticate requests before Handle.
+// no index record. Requests within an operation run one at a time and wait
+// for each other only within their admission budget (see admit); operations
+// run independently. Callers must authenticate requests before Handle.
 type Engine struct {
 	mu         sync.Mutex
 	config     Config
@@ -61,7 +72,8 @@ type Engine struct {
 }
 
 type operation struct {
-	mu         sync.Mutex
+	// gate holds one token while a request owns the operation.
+	gate       chan struct{}
 	id         int
 	lineage    [32]byte
 	rows       *rowAdapter
@@ -131,7 +143,7 @@ func (e *Engine) operation(id int) *operation {
 	}
 	op := e.operations[id]
 	if op == nil {
-		op = &operation{id: id, lineage: Lineage(e.config.Namespace, e.config.ServerKID, id), rows: newRowAdapter(e.store, e.config.Namespace)}
+		op = &operation{gate: make(chan struct{}, 1), id: id, lineage: Lineage(e.config.Namespace, e.config.ServerKID, id), rows: newRowAdapter(e.store, e.config.Namespace)}
 		e.operations[id] = op
 	}
 	return op
@@ -163,8 +175,12 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	if op == nil {
 		return failure(request, "owner_unavailable", "provider is closed", wire.OutcomeUnresolved)
 	}
-	op.mu.Lock()
-	defer op.mu.Unlock()
+	if !op.admit(ctx) {
+		// Nothing ran, but the condition is transient: Mythic keeps a reply it
+		// could not seal and sends the same request again.
+		return failure(request, "busy", "operation is serving other requests; this request had no effect", wire.OutcomeUnresolved)
+	}
+	defer op.release()
 	defer op.rows.bind(ctx)()
 	switch request.Method {
 	case wire.PrepareProfile:
@@ -176,6 +192,32 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	}
 	return failure(request, "invalid_input", "unsupported operation", wire.OutcomeRejected)
 }
+
+// admit takes the operation for one request. A request with a deadline waits
+// for at most 1/admissionShare of the time it has left on arrival and is
+// refused after that, so an admitted request always keeps the rest of its
+// budget for its own work. A request that started its storage calls with
+// almost no time left would run into the transport's timeout, which ends the
+// process for every operation.
+func (op *operation) admit(ctx context.Context) bool {
+	wait := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithDeadline(ctx, time.Now().Add(time.Until(deadline)/admissionShare))
+		defer cancel()
+	}
+	if wait.Err() != nil {
+		return false
+	}
+	select {
+	case op.gate <- struct{}{}:
+		return true
+	case <-wait.Done():
+		return false
+	}
+}
+
+func (op *operation) release() { <-op.gate }
 
 // ensure opens the operation's server, creating its identity only when create
 // is set. Opening reads exactly the identity row, which identifies it.
@@ -232,7 +274,7 @@ func (e *Engine) prepareProfile(op *operation, request wire.Request) wire.Respon
 		ServerKID            string `json:"server_kid"`
 		ServerPublicKey      []byte `json:"server_public_key"`
 		ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
-	}{2, strconv.FormatUint(e.config.ServerKID, 10), op.identityPK, op.mldsaPK})
+	}{materialVersion, strconv.FormatUint(e.config.ServerKID, 10), op.identityPK, op.mldsaPK})
 	response := reply(request)
 	response.ProfileRef, response.Namespace, response.StateID = profileRef(op.id), e.config.Namespace, op.identityID
 	// Builders read this material from agent_config; the API has no other
@@ -556,11 +598,11 @@ func (e *Engine) Close() {
 	}
 	e.mu.Unlock()
 	for _, op := range operations {
-		op.mu.Lock()
+		op.gate <- struct{}{}
 		if op.server != nil {
 			op.server.Close()
 			op.server = nil
 		}
-		op.mu.Unlock()
+		op.release()
 	}
 }
