@@ -15,9 +15,9 @@ import (
 
 const Version = "0.3.0"
 
-// maxResultRetentionSeconds is the largest retention Mythic can apply: its
-// retention job reads the advertised value as a 32-bit integer, and one
-// provider's larger value stops pruning for every provider.
+// maxResultRetentionSeconds is the largest retention Mythic accepts: its
+// retention job reads the advertised value as a 32-bit integer, and it
+// refuses a registration that advertises more.
 const maxResultRetentionSeconds = math.MaxInt32
 
 type Config struct {
