@@ -203,7 +203,7 @@ func TestPoseidonBeaconcryptMythicE2E(t *testing.T) {
 		awaitPoseidonTaskSubmitted(t, ctx, db, container, secondTask)
 		release()
 		assertPoseidonPWD(t, ctx, db, agent, secondTask, agentDirectory)
-		assertE2EStore(t, db, providerName, 2)
+		assertE2EStore(t, db, providerName, poseidonSessionStateIDs(t, db, `callback.id=$1`, callbackID))
 		t.Log("Same live Poseidon completed another pwd after provider restart")
 		_ = createPoseidonTask(t, ctx, client, endpoint, token, callbackDisplayID, "exit")
 		agent.waitSuccess(t, 30*time.Second)
@@ -346,7 +346,18 @@ func assertPoseidonMatrixTotals(t *testing.T, db *sqlx.DB, payloadID int, provid
 	if err := db.Get(&responses, `SELECT count(*) FROM response JOIN task ON task.id=response.task_id JOIN callback ON callback.id=task.callback_id WHERE callback.registered_payload_id=$1`, payloadID); err != nil || responses != 38 {
 		t.Fatalf("matrix plus recovery must store exactly 38 responses: got=%d error=%v", responses, err)
 	}
-	assertE2EStore(t, db, providerName, 2)
+	assertE2EStore(t, db, providerName, poseidonSessionStateIDs(t, db, `callback.registered_payload_id=$1`, payloadID))
+}
+
+// poseidonSessionStateIDs returns the session row of each callback that
+// condition selects.
+func poseidonSessionStateIDs(t *testing.T, db *sqlx.DB, condition string, argument any) []string {
+	t.Helper()
+	var stateIDs []string
+	if err := db.Select(&stateIDs, `SELECT b.state_id FROM callback JOIN crypto_provider_binding b ON b.id=callback.crypto_provider_binding_id WHERE `+condition, argument); err != nil || len(stateIDs) == 0 {
+		t.Fatalf("callbacks have no session rows: %v", err)
+	}
+	return stateIDs
 }
 
 func seedPoseidonHTTPProfile(t *testing.T, db *sqlx.DB) {

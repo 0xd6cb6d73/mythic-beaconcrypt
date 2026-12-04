@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -217,7 +219,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	for agent, stateID := range sessions {
 		assertE2EStateAdvanced(t, db, providerName, profile.namespace, stateID, before[agent])
 	}
-	assertE2EStore(t, db, providerName, sessions)
+	assertE2EStore(t, db, providerName, slices.Collect(maps.Values(sessions)))
 	providerProcess.stop(t)
 	waitE2EProviderQueuesReleased(t, ctx, brokerURL, providerName)
 	restored := startE2EProcess(t, ctx, providerBinary, nil, providerEnv)
@@ -277,7 +279,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	if final["tracking"] != "HTTP still works after binary APIs" {
 		t.Fatal("HTTP/native state diverged after byte APIs")
 	}
-	assertE2EStore(t, db, providerName, sessions)
+	assertE2EStore(t, db, providerName, slices.Collect(maps.Values(sessions)))
 	var callbacks, stages int
 	if err = db.Get(&callbacks, `SELECT count(*) FROM callback WHERE registered_payload_id=$1`, payloadID); err != nil {
 		t.Fatal(err)
@@ -637,9 +639,12 @@ func assertE2ECampaignCheckpointIsolation(t *testing.T, ctx context.Context, db 
 
 // Every open and seal saves its result against its session row in the same
 // commit that advances the row, which registration created at revision 1.
-func assertE2EStore(t *testing.T, db *sqlx.DB, name string, sessions map[*e2eAgent]string) {
+func assertE2EStore(t *testing.T, db *sqlx.DB, name string, stateIDs []string) {
 	t.Helper()
-	for _, stateID := range sessions {
+	if len(stateIDs) == 0 {
+		t.Fatal("no session rows to check")
+	}
+	for _, stateID := range stateIDs {
 		var revision, results int64
 		if err := db.QueryRow(`SELECT s.revision,(SELECT count(*) FROM crypto_provider_result r WHERE r.provider_id=s.provider_id AND r.namespace=s.namespace AND r.state_id=s.state_id) FROM crypto_provider_state s JOIN consuming_container c ON c.id=s.provider_id WHERE c.name=$1 AND s.state_id=$2`, name, stateID).Scan(&revision, &results); err != nil {
 			t.Fatalf("session row missing: %v", err)

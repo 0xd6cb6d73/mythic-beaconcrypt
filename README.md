@@ -33,7 +33,7 @@ The Go module requires MythicContainer `v1.7.0-rc5` and replaces it with the `cr
 
 ## Build and development
 
-Install [pre-commit](https://pre-commit.com/#install), Go 1.26+ (production uses patched Go 1.27.2), a C compiler, `curl`, `sha256sum`, `flock`, and `ripgrep`. Builds support Linux amd64 and arm64 and use the matching published Beaconcrypt archive. On Debian/Ubuntu, install the tools with `apt install build-essential curl coreutils util-linux ripgrep`. A Rust toolchain is not required.
+Install [pre-commit](https://pre-commit.com/#install), Go 1.26+ (the container build uses the Go release pinned in `Payload_Type/mythic_beaconcrypt/Dockerfile`), a C compiler, `curl`, `sha256sum`, `flock`, and `ripgrep`. Builds support Linux amd64 and arm64 and use the matching published Beaconcrypt archive. On Debian/Ubuntu, install the tools with `apt install build-essential curl coreutils util-linux ripgrep`. A Rust toolchain is not required.
 
 ```sh
 make setup

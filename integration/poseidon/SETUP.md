@@ -59,11 +59,9 @@ build in a Mythic operation creates that operation's native server identity.
 Each callback's session is a separate storage row; other operations use
 independent identities and rows. There is no separate `--initialize` step.
 
-The pinned MythicContainer SDK does not yet expose `supported_crypto_schemes`.
-A narrow local sync adapter adds that generic field to the full payload
-definition on startup and forced resync. It retains the SDK's command metadata,
-queue consumers, build/task handlers, and container startup authorization. The
-adapter can be removed once the SDK exposes the declaration directly.
+Poseidon sets `supported_crypto_schemes` in its payload definition through the
+MythicContainer SDK, so the declaration reaches Mythic with the normal payload
+type sync.
 
 Poseidon's Beaconcrypt build integration supports Linux and macOS `AMD_x64` and `ARM_x64`
 executables (`mode=default`) with exactly one direct `http` profile or one P2P
