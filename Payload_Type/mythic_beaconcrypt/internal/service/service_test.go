@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/storage"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	sdk "github.com/MythicMeta/MythicContainer/rabbitmq"
 	"github.com/google/uuid"
@@ -105,7 +106,7 @@ func TestHandlerPreservesRequestScopeAndAuthorization(t *testing.T) {
 			handler := NewHandler(processorFunc(func(ctx context.Context, got wire.Request) wire.Response {
 				calls++
 				// Mythic accepts the request's context through a storage call.
-				if err := loadRow(ctx, store); !errors.Is(err, wire.ErrNotFound) {
+				if err := loadRow(ctx, store); !errors.Is(err, wirecheck.ErrNotFound) {
 					t.Fatalf("storage call: %v", err)
 				}
 				if !reflect.DeepEqual(got, request) {
@@ -138,7 +139,7 @@ func TestHandlerPreservesRequestScopeAndAuthorization(t *testing.T) {
 			if response.RequestID != request.RequestID || response.OperationScopeID != request.OperationScopeID || response.AuthContext != request.AuthContext || response.Success != success || calls != 1 {
 				t.Fatalf("response correlation changed: %#v, calls=%d", response, calls)
 			}
-			err = response.Validate(request)
+			err = wirecheck.Response(response, request)
 			if success && err != nil {
 				t.Fatal(err)
 			}
@@ -183,13 +184,13 @@ func TestHandlerAnswersSuccessOnlyAfterMythicAcceptsAStorageCall(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name == "storage accepted" {
-				if err := response.Validate(request); err != nil || !response.Success || len(response.AgentConfig) == 0 {
+				if err := wirecheck.Response(response, request); err != nil || !response.Success || len(response.AgentConfig) == 0 {
 					t.Fatalf("accepted request lost its result: %+v %v", response, err)
 				}
 				return
 			}
 			var failure *wire.Failure
-			if err := response.Validate(request); response.Success || !errors.As(err, &failure) || failure.Code != "unauthorized" || failure.Outcome != wire.OutcomeRejected || len(response.AgentConfig) != 0 || response.ProfileRef != "" {
+			if err := wirecheck.Response(response, request); response.Success || !errors.As(err, &failure) || failure.Code != "unauthorized" || failure.Outcome != wire.OutcomeRejected || len(response.AgentConfig) != 0 || response.ProfileRef != "" {
 				t.Fatalf("request without an accepted storage call succeeded: %+v (%v)", response, err)
 			}
 		})
@@ -227,7 +228,7 @@ func TestSyncUsesV4ContainerWireAndConfiguredMetadata(t *testing.T) {
 		if !reflect.DeepEqual(message.Container.Capabilities, config.Capabilities) {
 			t.Fatalf("advertised capabilities differ from config: %#v vs %#v", message.Container.Capabilities, config.Capabilities)
 		}
-		if err := message.Container.Capabilities.Validate(); err != nil {
+		if err := wirecheck.Capabilities(message.Container.Capabilities); err != nil {
 			t.Fatal(err)
 		}
 		return []byte(`{"success":true}`), nil
@@ -243,7 +244,7 @@ func TestSyncUsesV4ContainerWireAndConfiguredMetadata(t *testing.T) {
 func TestSyncRejectsFailureWithoutRetry(t *testing.T) {
 	for _, reply := range []string{`{"success":false,"error":"unsupported container"}`, `not JSON`, `{}`} {
 		calls := 0
-		err := Sync(context.Background(), callerFunc(func(context.Context, string, []byte) ([]byte, error) { calls++; return []byte(reply), nil }), Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: wire.MinResultRetentionSeconds}})
+		err := Sync(context.Background(), callerFunc(func(context.Context, string, []byte) ([]byte, error) { calls++; return []byte(reply), nil }), Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: wirecheck.MinResultRetentionSeconds}})
 		if err == nil || calls != 1 {
 			t.Fatalf("failed sync accepted or repeated: %v calls=%d", err, calls)
 		}
@@ -251,7 +252,7 @@ func TestSyncRejectsFailureWithoutRetry(t *testing.T) {
 }
 
 func TestSyncRejectsInvalidAdvertisementBeforePublishing(t *testing.T) {
-	valid := Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: wire.MinResultRetentionSeconds}}
+	valid := Config{Name: "example", RPCTimeout: time.Second, Capabilities: wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{"example"}, Establishment: "single_round", SessionPersistence: "volatile", MaxMessageBytes: 1024, ResultRetentionSeconds: wirecheck.MinResultRetentionSeconds}}
 	for _, change := range []func(*Config){
 		func(config *Config) { config.Name = "bad:name" },
 		func(config *Config) { config.Capabilities.APIVersion = 0 },

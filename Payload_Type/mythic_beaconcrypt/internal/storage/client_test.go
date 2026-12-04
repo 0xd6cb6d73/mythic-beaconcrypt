@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	sdk "github.com/MythicMeta/MythicContainer/rabbitmq"
 )
@@ -148,10 +149,10 @@ func TestStorageClientRejectsInvalidRequestsBeforeSending(t *testing.T) {
 		t.Fatal("invalid request was sent")
 		return nil, nil
 	})
-	if _, err := client.Commit(context.Background(), wire.CommitRequest{Namespace: "ns"}); !errors.Is(err, wire.ErrInvalidInput) {
+	if _, err := client.Commit(context.Background(), wire.CommitRequest{Namespace: "ns"}); !errors.Is(err, wirecheck.ErrInvalidInput) {
 		t.Fatalf("empty commit: %v", err)
 	}
-	if _, err := client.Load(context.Background(), wire.StateKey{Namespace: "ns", StateID: "bad id"}); !errors.Is(err, wire.ErrInvalidInput) {
+	if _, err := client.Load(context.Background(), wire.StateKey{Namespace: "ns", StateID: "bad id"}); !errors.Is(err, wirecheck.ErrInvalidInput) {
 		t.Fatalf("invalid key: %v", err)
 	}
 }
@@ -194,7 +195,7 @@ func TestStorageClientRejectsMalformedOrMismatchedReplies(t *testing.T) {
 }
 
 func TestStorageClientMapsCorrelatedFailures(t *testing.T) {
-	for code, sentinel := range map[string]error{"not_found": wire.ErrNotFound, "precondition_failed": wire.ErrPreconditionFailed, "request_conflict": wire.ErrRequestConflict, "invalid_input": wire.ErrInvalidInput, "unauthorized": ErrUnauthorized} {
+	for code, sentinel := range map[string]error{"not_found": wirecheck.ErrNotFound, "precondition_failed": wirecheck.ErrPreconditionFailed, "request_conflict": wirecheck.ErrRequestConflict, "invalid_input": wirecheck.ErrInvalidInput, "unauthorized": ErrUnauthorized} {
 		t.Run(code, func(t *testing.T) {
 			client := newTestClient(t, func(_ context.Context, route string, body []byte) ([]byte, error) {
 				req := decodeRequest(t, route, body)
@@ -204,7 +205,7 @@ func TestStorageClientMapsCorrelatedFailures(t *testing.T) {
 			if !errors.Is(err, sentinel) {
 				t.Fatalf("wrong error: %v", err)
 			}
-			var precondition *wire.PreconditionError
+			var precondition *wirecheck.PreconditionError
 			if code == "precondition_failed" && (!errors.As(err, &precondition) || precondition.StateID != "marker") {
 				t.Fatalf("precondition failure lost its row: %v", err)
 			}
@@ -214,7 +215,7 @@ func TestStorageClientMapsCorrelatedFailures(t *testing.T) {
 		req := decodeRequest(t, route, body)
 		return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.StorageFailure{Code: "precondition_failed"}}), nil
 	})
-	if _, err := client.Load(context.Background(), wire.StateKey{Namespace: "ns", StateID: "row"}); err == nil || errors.Is(err, wire.ErrPreconditionFailed) {
+	if _, err := client.Load(context.Background(), wire.StateKey{Namespace: "ns", StateID: "row"}); err == nil || errors.Is(err, wirecheck.ErrPreconditionFailed) {
 		t.Fatalf("precondition failure without a row was trusted: %v", err)
 	}
 }
@@ -224,7 +225,7 @@ func TestStorageClientNeverAutomaticallyRetriesUncertainCommit(t *testing.T) {
 	lost := errors.New("response lost after commit")
 	client := newTestClient(t, func(context.Context, string, []byte) ([]byte, error) { calls++; return nil, lost })
 	_, err := client.Commit(context.Background(), wire.CommitRequest{Namespace: "ns", Writes: []wire.StateWrite{{StateID: "a"}}})
-	if calls != 1 || !errors.Is(err, lost) || errors.Is(err, wire.ErrNotFound) {
+	if calls != 1 || !errors.Is(err, lost) || errors.Is(err, wirecheck.ErrNotFound) {
 		t.Fatalf("uncertain commit was trusted or retried: %d %v", calls, err)
 	}
 }
@@ -242,7 +243,7 @@ func TestStorageClientForwardsTransientSDKAuthorization(t *testing.T) {
 		return responseBytes(t, response{APIVersion: wire.APIVersion, RequestID: req.RequestID, ProviderName: req.ProviderName, Error: &wire.StorageFailure{Code: "not_found"}}), nil
 	})
 	_, err := client.Load(sdk.NewContextWithAuthToken(context.Background(), token), wire.StateKey{Namespace: "ns", StateID: "row"})
-	if !errors.Is(err, wire.ErrNotFound) {
+	if !errors.Is(err, wirecheck.ErrNotFound) {
 		t.Fatalf("unexpected storage failure: %v", err)
 	}
 }

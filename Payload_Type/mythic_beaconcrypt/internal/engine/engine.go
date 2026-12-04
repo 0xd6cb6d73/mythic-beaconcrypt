@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	"github.com/google/uuid"
 )
@@ -111,7 +112,7 @@ func New(config Config, factory Factory, store Store) (*Engine, error) {
 	if config.Namespace == "" {
 		config.Namespace = "beaconcrypt"
 	}
-	if (wire.StateKey{Namespace: config.Namespace, StateID: "x"}).Validate() != nil {
+	if wirecheck.StateKey(wire.StateKey{Namespace: config.Namespace, StateID: "x"}) != nil {
 		return nil, errors.New("invalid storage namespace")
 	}
 	if config.ResultRetentionSeconds == 0 {
@@ -190,7 +191,7 @@ func (e *Engine) leave(op *operation) {
 // Handle answers one authenticated provider request. The request's transient
 // auth context never enters storage.
 func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response {
-	if err := request.Validate(); err != nil {
+	if err := wirecheck.Request(request); err != nil {
 		return failure(request, "invalid_input", err.Error(), wire.OutcomeRejected)
 	}
 	if len(request.Message) > MaxProviderMessageBytes {
@@ -390,9 +391,9 @@ func (e *Engine) savedResult(ctx context.Context, stateID string, request wire.R
 	switch {
 	case err == nil:
 		response = restoreResponse(request, saved.Result)
-	case errors.Is(err, wire.ErrRequestConflict):
+	case errors.Is(err, wirecheck.ErrRequestConflict):
 		response = failure(request, "request_conflict", "request ID has different immutable input", wire.OutcomeRejected)
-	case errors.Is(err, wire.ErrNotFound):
+	case errors.Is(err, wirecheck.ErrNotFound):
 		return nil
 	default:
 		response = failure(request, "storage_unavailable", "cannot determine the prior request outcome", wire.OutcomeUnresolved)
@@ -402,7 +403,7 @@ func (e *Engine) savedResult(ctx context.Context, stateID string, request wire.R
 
 // definite reports whether a storage error proves that nothing was applied.
 func definite(err error) bool {
-	return errors.Is(err, wire.ErrPreconditionFailed) || errors.Is(err, wire.ErrRequestConflict) || errors.Is(err, wire.ErrInvalidInput) || errors.Is(err, wire.ErrNotFound)
+	return errors.Is(err, wirecheck.ErrPreconditionFailed) || errors.Is(err, wirecheck.ErrRequestConflict) || errors.Is(err, wirecheck.ErrInvalidInput) || errors.Is(err, wirecheck.ErrNotFound)
 }
 
 // settle turns a finished server call into a response. A result the store
@@ -424,9 +425,9 @@ func (e *Engine) settle(ctx context.Context, op *operation, request wire.Request
 		// The call failed before its commit: a storage read or a native error.
 		// Nothing was applied, but the cause may be transient.
 		return failure(request, "native_failure", "operation failed before its commit", wire.OutcomeUnresolved), false
-	case errors.Is(outcome.err, wire.ErrPreconditionFailed):
+	case errors.Is(outcome.err, wirecheck.ErrPreconditionFailed):
 		return wire.Response{}, true
-	case errors.Is(outcome.err, wire.ErrRequestConflict):
+	case errors.Is(outcome.err, wirecheck.ErrRequestConflict):
 		return failure(request, "request_conflict", "request ID has different immutable input", wire.OutcomeRejected), false
 	case definite(outcome.err):
 		return failure(request, "storage_rejected", "storage refused the operation commit", wire.OutcomeRejected), false
@@ -523,7 +524,7 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 		response.AuthContext = ""
 		response.ProfileRef, response.SessionRef, response.Namespace, response.StateID, response.Message = request.ProfileRef, sessionRef(transition.KeyID), e.config.Namespace, created[0], outer
 		encoded, err := json.Marshal(response)
-		if err != nil || len(encoded) > wire.MaxResultBytes {
+		if err != nil || len(encoded) > wirecheck.MaxResultBytes {
 			problem = "registration result cannot be saved"
 			return nil, errRejected
 		}
@@ -623,7 +624,7 @@ func (e *Engine) message(ctx context.Context, op *operation, request wire.Reques
 			}
 			response.AuthContext = ""
 			encoded, err := json.Marshal(response)
-			if err != nil || len(encoded) > wire.MaxResultBytes {
+			if err != nil || len(encoded) > wirecheck.MaxResultBytes {
 				return nil, errors.New("operation result cannot be saved")
 			}
 			op.rows.attach(wire.ResultRecord{StateID: request.StateID, RequestID: request.RequestID, InputDigest: digest, Result: encoded})
@@ -659,10 +660,10 @@ func restoreResponse(request wire.Request, raw json.RawMessage) wire.Response {
 		check.Success, check.Error = true, nil
 		checkRequest := request
 		checkRequest.Method = ""
-		if err := check.Validate(checkRequest); err != nil {
+		if err := wirecheck.Response(check, checkRequest); err != nil {
 			return failure(request, "invalid_result", "saved failure does not match", wire.OutcomeUnresolved)
 		}
-	} else if err := response.Validate(request); err != nil {
+	} else if err := wirecheck.Response(response, request); err != nil {
 		return failure(request, "invalid_result", "saved request result does not match", wire.OutcomeUnresolved)
 	}
 	return response

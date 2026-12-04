@@ -12,6 +12,7 @@ import (
 	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/engine"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	"github.com/google/uuid"
 )
@@ -38,7 +39,7 @@ func nativeRequest(method string, operation int) wire.Request {
 func nativeHandle(t *testing.T, e *engine.Engine, request wire.Request) wire.Response {
 	t.Helper()
 	response := e.Handle(context.Background(), request)
-	if err := response.Validate(request); err != nil || !response.Success {
+	if err := wirecheck.Response(response, request); err != nil || !response.Success {
 		t.Fatalf("%s failed: %+v (%v)", request.Method, response.Error, err)
 	}
 	return response

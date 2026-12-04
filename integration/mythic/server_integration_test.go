@@ -96,11 +96,11 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 		t.Fatalf("provider startup must not create any state: count=%d err=%v", stateCount, err)
 	}
 	auth := rabbitmq.RabbitMQAuthContext{OperationID: operationID, OperatorID: operatorID}
-	keys, err := rabbitmq.PrepareCryptoProviderKeys("provider:"+providerName+":beaconcrypt", operationID, auth)
+	bindingID, _, err := rabbitmq.PrepareCryptoProviderProfile("provider:"+providerName+":beaconcrypt", operationID, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if keys.BindingID == nil {
+	if bindingID == "" {
 		t.Fatal("actual Mythic did not persist provider profile binding")
 	}
 	parentConnection, err := rabbitmq.RabbitMQConnection.GetConnection()
@@ -108,7 +108,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = parentConnection.CloseDeadline(time.Now().Add(time.Second)) })
-	profile := loadE2EProfile(t, db, *keys.BindingID)
+	profile := loadE2EProfile(t, db, bindingID)
 	kid, material := profile.kid, profile.material
 	// The profile's state is the operation's identity row.
 	if !strings.HasPrefix(profile.stateID, "bc/") || profile.namespace != "beaconcrypt-e2e" {
@@ -120,11 +120,11 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	otherAuth := rabbitmq.RabbitMQAuthContext{OperationID: otherOperationID, OperatorID: operatorID}
-	otherKeys, err := rabbitmq.PrepareCryptoProviderKeys("provider:"+providerName+":beaconcrypt", otherOperationID, otherAuth)
-	if err != nil || otherKeys.BindingID == nil {
+	otherBindingID, _, err := rabbitmq.PrepareCryptoProviderProfile("provider:"+providerName+":beaconcrypt", otherOperationID, otherAuth)
+	if err != nil || otherBindingID == "" {
 		t.Fatalf("second campaign profile preparation failed: %v", err)
 	}
-	otherProfile := loadE2EProfile(t, db, *otherKeys.BindingID)
+	otherProfile := loadE2EProfile(t, db, otherBindingID)
 	if !strings.HasPrefix(otherProfile.stateID, "bc/") || profile.namespace != otherProfile.namespace || profile.stateID == otherProfile.stateID || bytes.Equal(material.ServerPublicKey, otherProfile.material.ServerPublicKey) {
 		t.Fatal("operations must have distinct identity rows and native server identities")
 	}
@@ -138,15 +138,15 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 	}
 	assertE2EStateUnchanged(t, db, providerName, profile.namespace, profile.stateID, firstBeforeOtherCampaign)
 	// Independent builds in the same operation share its native identity.
-	sameCampaignKeys, err := rabbitmq.PrepareCryptoProviderKeys("provider:"+providerName+":beaconcrypt", operationID, auth)
-	if err != nil || sameCampaignKeys.BindingID == nil {
+	sameCampaignBindingID, _, err := rabbitmq.PrepareCryptoProviderProfile("provider:"+providerName+":beaconcrypt", operationID, auth)
+	if err != nil || sameCampaignBindingID == "" {
 		t.Fatalf("same-campaign profile preparation failed: %v", err)
 	}
-	sameCampaignProfile := loadE2EProfile(t, db, *sameCampaignKeys.BindingID)
-	if *sameCampaignKeys.BindingID == *keys.BindingID || sameCampaignProfile.stateID != profile.stateID || !bytes.Equal(sameCampaignProfile.material.ServerPublicKey, material.ServerPublicKey) {
+	sameCampaignProfile := loadE2EProfile(t, db, sameCampaignBindingID)
+	if sameCampaignBindingID == bindingID || sameCampaignProfile.stateID != profile.stateID || !bytes.Equal(sameCampaignProfile.material.ServerPublicKey, material.ServerPublicKey) {
 		t.Fatal("builds in one operation must share its identity while keeping distinct profile bindings")
 	}
-	payloadID, payloadUUID, c2Name := seedE2EPayload(t, db, operationID, operatorID, providerName, *keys.BindingID)
+	payloadID, payloadUUID, c2Name := seedE2EPayload(t, db, operationID, operatorID, providerName, bindingID)
 	first := registerE2EClient(t, ctx, client, endpoint, c2Name, payloadUUID, kid, material)
 	second := registerE2EClient(t, ctx, client, endpoint, c2Name, payloadUUID, kid, material)
 	if first.callbackUUID == second.callbackUUID {
@@ -159,7 +159,7 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 			t.Fatalf("real callback/session transition failed: %v", err)
 		}
 	}
-	_, otherPayloadUUID, otherC2Name := seedE2EPayload(t, db, otherOperationID, operatorID, providerName, *otherKeys.BindingID)
+	_, otherPayloadUUID, otherC2Name := seedE2EPayload(t, db, otherOperationID, operatorID, providerName, otherBindingID)
 	otherFirst := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material)
 	otherSecond := registerE2EClient(t, ctx, client, endpoint, otherC2Name, otherPayloadUUID, otherProfile.kid, otherProfile.material)
 	otherBeforeFirstMessages := loadE2EState(t, db, providerName, otherProfile.namespace, e2eSessionStateID(t, db, otherFirst))
@@ -248,11 +248,11 @@ func TestBeaconcryptMythicE2E(t *testing.T) {
 		auth      rabbitmq.RabbitMQAuthContext
 		profile   e2eProfile
 	}{{operationID, auth, profile}, {otherOperationID, otherAuth, otherProfile}} {
-		keys, err := rabbitmq.PrepareCryptoProviderKeys("provider:"+providerName+":beaconcrypt", item.operation, item.auth)
-		if err != nil || keys.BindingID == nil {
+		restoredBindingID, _, err := rabbitmq.PrepareCryptoProviderProfile("provider:"+providerName+":beaconcrypt", item.operation, item.auth)
+		if err != nil || restoredBindingID == "" {
 			t.Fatalf("restored campaign profile failed: %v", err)
 		}
-		reloaded := loadE2EProfile(t, db, *keys.BindingID)
+		reloaded := loadE2EProfile(t, db, restoredBindingID)
 		if reloaded.stateID != item.profile.stateID || !bytes.Equal(reloaded.material.ServerPublicKey, item.profile.material.ServerPublicKey) {
 			t.Fatal("campaign identity or state routing changed after restart")
 		}

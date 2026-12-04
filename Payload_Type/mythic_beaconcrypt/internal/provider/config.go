@@ -4,21 +4,16 @@ package provider
 import (
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"strconv"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/engine"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/service"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
 const Version = "0.3.0"
-
-// maxResultRetentionSeconds is the largest retention Mythic accepts: its
-// retention job reads the advertised value as a 32-bit integer, and it
-// refuses a registration that advertises more.
-const maxResultRetentionSeconds = math.MaxInt32
 
 type Config struct {
 	Service service.Config
@@ -35,8 +30,8 @@ func LoadConfig() (Config, error) {
 		return Config{}, errors.New("invalid BEACONCRYPT_SERVER_KID")
 	}
 	retention, err := strconv.Atoi(env("BEACONCRYPT_RESULT_RETENTION_SECONDS", "86400"))
-	if err != nil || retention < wire.MinResultRetentionSeconds || retention > maxResultRetentionSeconds {
-		return Config{}, fmt.Errorf("BEACONCRYPT_RESULT_RETENTION_SECONDS must be an integer from %d to %d", wire.MinResultRetentionSeconds, maxResultRetentionSeconds)
+	if err != nil || retention < wirecheck.MinResultRetentionSeconds || retention > wirecheck.MaxResultRetentionSeconds {
+		return Config{}, fmt.Errorf("BEACONCRYPT_RESULT_RETENTION_SECONDS must be an integer from %d to %d", wirecheck.MinResultRetentionSeconds, wirecheck.MaxResultRetentionSeconds)
 	}
 	config := Config{Service: runtime, Engine: engine.Config{Namespace: env("BEACONCRYPT_NAMESPACE", "beaconcrypt"), ServerKID: kid, ResultRetentionSeconds: retention}}
 	config.Service.Description = "Beaconcrypt cryptographic provider"

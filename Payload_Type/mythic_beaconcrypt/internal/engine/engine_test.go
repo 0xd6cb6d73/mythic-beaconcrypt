@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	"github.com/google/uuid"
 )
@@ -38,7 +39,7 @@ func testRequest(method string, operation int) wire.Request {
 func mustHandle(t *testing.T, e *Engine, request wire.Request) wire.Response {
 	t.Helper()
 	response := e.Handle(context.Background(), request)
-	if err := response.Validate(request); err != nil || !response.Success {
+	if err := wirecheck.Response(response, request); err != nil || !response.Success {
 		t.Fatalf("%s failed: %+v (%v)", request.Method, response.Error, err)
 	}
 	return response
@@ -232,7 +233,7 @@ func TestFailedCommitAppliesNothingAndIsRetriedOrLeftUnresolved(t *testing.T) {
 	_, session := begin(t, e, profile)
 
 	// A commit that finds the row changed by another writer starts again.
-	store.FailNextCommit(&wire.PreconditionError{StateID: session.StateID})
+	store.FailNextCommit(&wirecheck.PreconditionError{StateID: session.StateID})
 	store.ResetStats()
 	sealed := mustHandle(t, e, sessionRequest(wire.Seal, session, []byte("retried")))
 	if frame, _ := parseFakeFrame(sealed.Message, "FS"); frame.seq != 2 || store.Stats().Commits != 2 {
@@ -254,7 +255,7 @@ func TestFailedCommitAppliesNothingAndIsRetriedOrLeftUnresolved(t *testing.T) {
 	}
 
 	// Writers that keep changing the row exhaust the attempts.
-	store.BeforeCommit = func(wire.CommitRequest) { store.FailNextCommit(&wire.PreconditionError{StateID: session.StateID}) }
+	store.BeforeCommit = func(wire.CommitRequest) { store.FailNextCommit(&wirecheck.PreconditionError{StateID: session.StateID}) }
 	requireFailure(t, e.Handle(context.Background(), sessionRequest(wire.Seal, session, []byte("contended"))), "storage_conflict", wire.OutcomeUnresolved)
 	store.BeforeCommit = nil
 }
@@ -441,7 +442,7 @@ func TestAdapterCommitsReadsAsExpectationsAndRefusesUnreadWrites(t *testing.T) {
 	if _, err := rowStateID(make([]byte, maxRowKeyBytes+1)); err == nil {
 		t.Fatal("oversized key accepted")
 	}
-	if id, err := rowStateID(make([]byte, maxRowKeyBytes)); err != nil || len(id) > wire.MaxStateIDBytes || !validRowStateID(id) {
+	if id, err := rowStateID(make([]byte, maxRowKeyBytes)); err != nil || len(id) > wirecheck.MaxStateIDBytes || !validRowStateID(id) {
 		t.Fatalf("largest key: %q %v", id, err)
 	}
 }
@@ -611,7 +612,7 @@ func TestBusyOperationRefusesQueuedRequestsWithinTheirBudget(t *testing.T) {
 	response := e.Handle(ctx, queued)
 	waited := time.Since(start)
 	requireFailure(t, response, "busy", wire.OutcomeUnresolved)
-	if err := response.Validate(queued); !errors.Is(err, response.Error) {
+	if err := wirecheck.Response(response, queued); !errors.Is(err, response.Error) {
 		t.Fatalf("refusal is not a valid correlated failure: %v", err)
 	}
 	if waited < maxAdmissionWait || waited > maxAdmissionWait+time.Second || ctx.Err() != nil {

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
@@ -128,7 +129,7 @@ func (s *Store) Load(ctx context.Context, key wire.StateKey) (wire.StoredState, 
 	if err := s.check(ctx); err != nil {
 		return wire.StoredState{}, err
 	}
-	if err := key.Validate(); err != nil {
+	if err := wirecheck.StateKey(key); err != nil {
 		return wire.StoredState{}, err
 	}
 	s.mu.Lock()
@@ -137,7 +138,7 @@ func (s *Store) Load(ctx context.Context, key wire.StateKey) (wire.StoredState, 
 	row, ok := s.rows[key]
 	if !ok {
 		s.stats.WireBytes += wireSize(key)
-		return wire.StoredState{}, wire.ErrNotFound
+		return wire.StoredState{}, wirecheck.ErrNotFound
 	}
 	row.StateBlob = bytes.Clone(row.StateBlob)
 	s.stats.StateBytesRead += len(row.StateBlob)
@@ -149,7 +150,7 @@ func (s *Store) Commit(ctx context.Context, req wire.CommitRequest) (wire.Commit
 	if err := s.check(ctx); err != nil {
 		return wire.CommitResult{}, err
 	}
-	if err := req.Validate(); err != nil {
+	if err := wirecheck.Commit(req); err != nil {
 		return wire.CommitResult{}, err
 	}
 	if s.BeforeCommit != nil {
@@ -168,7 +169,7 @@ func (s *Store) Commit(ctx context.Context, req wire.CommitRequest) (wire.Commit
 		key := resultKey{wire.StateKey{Namespace: req.Namespace, StateID: req.Result.StateID}, req.Result.RequestID}
 		if saved, ok := s.results[key]; ok {
 			if saved.InputDigest != req.Result.InputDigest {
-				return wire.CommitResult{}, wire.ErrRequestConflict
+				return wire.CommitResult{}, wirecheck.ErrRequestConflict
 			}
 			return wire.CommitResult{Revisions: []wire.RowRevision{}, Result: saved.Result, Cached: true}, nil
 		}
@@ -176,7 +177,7 @@ func (s *Store) Commit(ctx context.Context, req wire.CommitRequest) (wire.Commit
 	for _, e := range req.Expect {
 		row, present := s.rows[wire.StateKey{Namespace: req.Namespace, StateID: e.StateID}]
 		if e.Absent == present || present && row.Revision != e.Revision {
-			return wire.CommitResult{}, &wire.PreconditionError{StateID: e.StateID}
+			return wire.CommitResult{}, &wirecheck.PreconditionError{StateID: e.StateID}
 		}
 	}
 	rows := maps.Clone(s.rows)
@@ -184,7 +185,7 @@ func (s *Store) Commit(ctx context.Context, req wire.CommitRequest) (wire.Commit
 	written := 0
 	for _, w := range req.Writes {
 		key := wire.StateKey{Namespace: req.Namespace, StateID: w.StateID}
-		providerJSON, _ := wire.NormalizeProviderJSON(w.StateBlob, w.ProviderJSON)
+		providerJSON, _ := wirecheck.NormalizeProviderJSON(w.StateBlob, w.ProviderJSON)
 		row := rows[key]
 		row.StateKey, row.StateBlob, row.ProviderJSON = key, bytes.Clone(w.StateBlob), providerJSON
 		row.Revision++
@@ -197,7 +198,7 @@ func (s *Store) Commit(ctx context.Context, req wire.CommitRequest) (wire.Commit
 		key := wire.StateKey{Namespace: req.Namespace, StateID: req.Result.StateID}
 		row, ok := rows[key]
 		if !ok {
-			return wire.CommitResult{}, &wire.PreconditionError{StateID: req.Result.StateID}
+			return wire.CommitResult{}, &wirecheck.PreconditionError{StateID: req.Result.StateID}
 		}
 		s.results[resultKey{key, req.Result.RequestID}] = wire.OperationResult{StateKey: key, RequestID: req.Result.RequestID,
 			InputDigest: req.Result.InputDigest, Result: bytes.Clone(req.Result.Result), Revision: row.Revision, CreatedAt: time.Now()}
@@ -217,7 +218,7 @@ func (s *Store) LookupResult(ctx context.Context, req wire.LookupResultRequest) 
 	if err := s.check(ctx); err != nil {
 		return wire.OperationResult{}, err
 	}
-	if err := req.Validate(); err != nil {
+	if err := wirecheck.LookupResult(req); err != nil {
 		return wire.OperationResult{}, err
 	}
 	s.mu.Lock()
@@ -226,10 +227,10 @@ func (s *Store) LookupResult(ctx context.Context, req wire.LookupResultRequest) 
 	s.stats.WireBytes += wireSize(req)
 	saved, ok := s.results[resultKey{req.StateKey, req.RequestID}]
 	if !ok {
-		return wire.OperationResult{}, wire.ErrNotFound
+		return wire.OperationResult{}, wirecheck.ErrNotFound
 	}
 	if saved.InputDigest != req.InputDigest {
-		return wire.OperationResult{}, wire.ErrRequestConflict
+		return wire.OperationResult{}, wirecheck.ErrRequestConflict
 	}
 	s.stats.WireBytes += wireSize(saved)
 	saved.Result = bytes.Clone(saved.Result)
@@ -256,7 +257,7 @@ func (s *Store) Handle(ctx context.Context, providerName string, body []byte) ([
 		decoder := json.NewDecoder(bytes.NewReader(request.Input))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(target); err != nil {
-			return wire.ErrInvalidInput
+			return wirecheck.ErrInvalidInput
 		}
 		return nil
 	}
@@ -279,16 +280,38 @@ func (s *Store) Handle(ctx context.Context, providerName string, body []byte) ([
 			result, err = s.LookupResult(ctx, input)
 		}
 	default:
-		err = wire.ErrInvalidInput
+		err = wirecheck.ErrInvalidInput
 	}
 	if errors.Is(err, ErrLostAcknowledgement) {
 		return nil, err
 	}
 	response := map[string]any{"api_version": wire.APIVersion, "request_id": request.RequestID, "provider_name": request.ProviderName, "success": err == nil}
 	if err != nil {
-		response["error"] = wire.NewStorageFailure(err)
+		response["error"] = storageFailure(err)
 	} else {
 		response["result"] = result
 	}
 	return json.Marshal(response)
+}
+
+// storageFailure maps a storage error to its wire code as Mythic's route does.
+func storageFailure(err error) *wire.StorageFailure {
+	failure := &wire.StorageFailure{Code: wire.StorageInternalError, Message: "crypto provider storage unavailable"}
+	for _, entry := range []struct {
+		cause error
+		code  string
+	}{
+		{wirecheck.ErrInvalidInput, wire.StorageInvalidInput}, {wirecheck.ErrNotFound, wire.StorageNotFound},
+		{wirecheck.ErrPreconditionFailed, wire.StoragePreconditionFailed}, {wirecheck.ErrRequestConflict, wire.StorageRequestConflict},
+	} {
+		if errors.Is(err, entry.cause) {
+			failure.Code, failure.Message = entry.code, entry.cause.Error()
+			break
+		}
+	}
+	var precondition *wirecheck.PreconditionError
+	if errors.As(err, &precondition) {
+		failure.Message, failure.StateID = precondition.Error(), precondition.StateID
+	}
+	return failure
 }

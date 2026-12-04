@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
@@ -17,7 +18,7 @@ import (
 const rowPrefix = "bc/"
 
 // maxRowKeyBytes is the longest library key whose state ID fits Mythic's limit.
-var maxRowKeyBytes = base64.RawURLEncoding.DecodedLen(wire.MaxStateIDBytes - len(rowPrefix))
+var maxRowKeyBytes = base64.RawURLEncoding.DecodedLen(wirecheck.MaxStateIDBytes - len(rowPrefix))
 
 func rowStateID(key []byte) (string, error) {
 	if len(key) == 0 || len(key) > maxRowKeyBytes {
@@ -123,7 +124,7 @@ func (a *rowAdapter) Load(key []byte) ([]byte, error) {
 		return bytes.Clone(read.value), nil
 	}
 	state, err := a.store.Load(a.ctx, wire.StateKey{Namespace: a.namespace, StateID: stateID})
-	if errors.Is(err, wire.ErrNotFound) {
+	if errors.Is(err, wirecheck.ErrNotFound) {
 		a.reads[stateID] = rowRead{}
 		a.readOrder = append(a.readOrder, stateID)
 		return nil, nil

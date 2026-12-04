@@ -13,6 +13,7 @@ import (
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/storage"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/transport"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
@@ -35,10 +36,10 @@ type Backend interface {
 type Factory func(storage.Store) (Backend, error)
 
 func syncMessage(config Config) ([]byte, error) {
-	if _, err := wire.RoutingKey(config.Name); err != nil {
+	if err := wirecheck.Name(config.Name); err != nil {
 		return nil, err
 	}
-	if err := config.Capabilities.Validate(); err != nil {
+	if err := wirecheck.Capabilities(config.Capabilities); err != nil {
 		return nil, err
 	}
 	return json.Marshal(map[string]any{
@@ -135,10 +136,8 @@ func Run(ctx context.Context, config Config, factory Factory) error {
 		processor.Close()
 	}()
 	ready := make(chan struct{})
-	route, err := wire.RoutingKey(config.Name)
-	if err != nil {
-		return err
-	}
+	// syncMessage checked the name above.
+	route := wire.RoutingKey(config.Name)
 	providerHandler := NewHandler(processor, config.RPCTimeout)
 	cryptoErrors, err := broker.ConsumeConcurrentRPC(ctx, route, func(ctx context.Context, body []byte) ([]byte, error) {
 		select {

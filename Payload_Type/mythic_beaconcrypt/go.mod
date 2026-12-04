@@ -34,4 +34,4 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 )
 
-replace github.com/MythicMeta/MythicContainer => github.com/0xd6cb6d73/MythicContainer v1.7.0-rc5.0.20261204094007-89752e5de492
+replace github.com/MythicMeta/MythicContainer => github.com/0xd6cb6d73/MythicContainer v1.7.0-rc5.0.20261204124904-4cc80093d035

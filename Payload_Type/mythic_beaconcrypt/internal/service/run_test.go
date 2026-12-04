@@ -19,6 +19,7 @@ import (
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/storage"
 	testbroker "github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/broker"
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	"github.com/MythicMeta/MythicContainer/rabbitmq"
 	"github.com/google/uuid"
@@ -47,10 +48,7 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 	defer closeLifecycleBroker(t, peer)
 	config := lifecycleConfig{Config: Config{Name: "beaconcrypt-test-" + uuid.NewString(), AMQPURL: address, RPCTimeout: 2 * time.Second, Description: "Lifecycle test provider", Version: "1.0.0"}, Engine: engine.Config{Namespace: "test", ResultRetentionSeconds: 3600}}
 	config.Capabilities = wire.Capabilities{APIVersion: wire.APIVersion, Schemes: []string{engine.Scheme}, Establishment: "single_round", SessionPersistence: "durable", MaxMessageBytes: engine.MaxProviderMessageBytes, ResultRetentionSeconds: config.Engine.ResultRetentionSeconds}
-	route, err := wire.RoutingKey(config.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	route := wire.RoutingKey(config.Name)
 	var syncs atomic.Int32
 	_, err = peer.ConsumeRPC(ctx, SyncRoute, func(ctx context.Context, body []byte) ([]byte, error) {
 		var message struct {
@@ -143,7 +141,7 @@ func TestRunLifecycleOverAMQP(t *testing.T) {
 	if err = json.Unmarshal(acceptedReply, &response); err != nil {
 		t.Fatal(err)
 	}
-	if err = response.Validate(accepted); err != nil || !response.Success {
+	if err = wirecheck.Response(response, accepted); err != nil || !response.Success {
 		t.Fatalf("prepare profile: %+v %v", response.Error, err)
 	}
 	created := response

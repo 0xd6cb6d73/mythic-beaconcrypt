@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/testsupport/mythicstore"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
@@ -14,14 +16,14 @@ func TestCapabilitiesAdvertiseOneSchemeWithoutSharingSlices(t *testing.T) {
 	e := testEngine(t, Config{}, store, &fakeFactory{})
 	want := []string{"beaconcrypt"}
 	capabilities := e.Capabilities()
-	if err := capabilities.Validate(); err != nil {
+	if err := wirecheck.Capabilities(capabilities); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(capabilities.Schemes, want) {
 		t.Fatalf("schemes=%v", capabilities.Schemes)
 	}
 	for _, scheme := range want {
-		if !capabilities.Supports(scheme) {
+		if !slices.Contains(capabilities.Schemes, scheme) {
 			t.Fatalf("missing %s", scheme)
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 )
 
@@ -24,7 +25,7 @@ type Config struct {
 // configuration, metadata, and capabilities belong to the provider package.
 func LoadConfig(defaultName, envPrefix string) (Config, error) {
 	name := env(envPrefix+"_PROVIDER_NAME", defaultName)
-	if _, err := wire.RoutingKey(name); err != nil {
+	if wirecheck.Name(name) != nil {
 		return Config{}, fmt.Errorf("invalid %s_PROVIDER_NAME", envPrefix)
 	}
 	address := os.Getenv("RABBITMQ_URL")

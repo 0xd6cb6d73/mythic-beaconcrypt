@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/transport"
+	"github.com/0xd6cb6d73/mythic-beaconcrypt/internal/wirecheck"
 	wire "github.com/MythicMeta/MythicContainer/cryptoproviderstructs"
 	"github.com/google/uuid"
 )
@@ -48,7 +49,7 @@ func New(caller transport.Caller, name string) (*Client, error) {
 	if caller == nil || name == "" {
 		return nil, errors.New("invalid crypto storage client configuration")
 	}
-	if _, err := wire.RoutingKey(name); err != nil {
+	if err := wirecheck.Name(name); err != nil {
 		return nil, err
 	}
 	return &Client{caller: caller, name: name}, nil
@@ -100,7 +101,7 @@ func (c *Client) call(ctx context.Context, method string, input, output any) err
 	if result.APIVersion != wire.APIVersion || result.RequestID != req.RequestID || result.ProviderName != c.name {
 		return errors.New("mismatched crypto storage response")
 	}
-	if accepted, ok := ctx.Value(authorizationKey{}).(*atomic.Bool); ok && (result.Success || result.Error != nil && result.Error.Code != "unauthorized") {
+	if accepted, ok := ctx.Value(authorizationKey{}).(*atomic.Bool); ok && (result.Success || result.Error != nil && result.Error.Code != wire.StorageUnauthorized) {
 		accepted.Store(true)
 	}
 	if !result.Success {
@@ -121,18 +122,18 @@ func (c *Client) call(ctx context.Context, method string, input, output any) err
 func storageError(failure *wire.StorageFailure) error {
 	var sentinel error
 	switch failure.Code {
-	case "invalid_input":
-		sentinel = wire.ErrInvalidInput
-	case "not_found":
-		sentinel = wire.ErrNotFound
-	case "precondition_failed":
+	case wire.StorageInvalidInput:
+		sentinel = wirecheck.ErrInvalidInput
+	case wire.StorageNotFound:
+		sentinel = wirecheck.ErrNotFound
+	case wire.StoragePreconditionFailed:
 		if failure.StateID == "" {
 			return errors.New("crypto storage precondition failure names no row")
 		}
-		return &wire.PreconditionError{StateID: failure.StateID}
-	case "request_conflict":
-		sentinel = wire.ErrRequestConflict
-	case "unauthorized":
+		return &wirecheck.PreconditionError{StateID: failure.StateID}
+	case wire.StorageRequestConflict:
+		sentinel = wirecheck.ErrRequestConflict
+	case wire.StorageUnauthorized:
 		sentinel = ErrUnauthorized
 	}
 	if sentinel != nil {
@@ -143,12 +144,12 @@ func storageError(failure *wire.StorageFailure) error {
 
 func (c *Client) Load(ctx context.Context, input wire.StateKey) (wire.StoredState, error) {
 	var output wire.StoredState
-	if err := input.Validate(); err != nil {
+	if err := wirecheck.StateKey(input); err != nil {
 		return output, err
 	}
 	err := c.call(ctx, "load", input, &output)
-	if err == nil && (output.StateKey != input || output.Revision < 1 || len(output.StateBlob) > wire.MaxStateBlobBytes ||
-		len(output.ProviderJSON) > wire.MaxProviderJSONBytes || !json.Valid(output.ProviderJSON)) {
+	if err == nil && (output.StateKey != input || output.Revision < 1 || len(output.StateBlob) > wirecheck.MaxStateBlobBytes ||
+		len(output.ProviderJSON) > wirecheck.MaxProviderJSONBytes || !json.Valid(output.ProviderJSON)) {
 		err = errors.New("invalid crypto storage state")
 	}
 	return output, err
@@ -158,7 +159,7 @@ func (c *Client) Load(ctx context.Context, input wire.StateKey) (wire.StoredStat
 // definite failure, and checks that a reply matches the request it answers.
 func (c *Client) Commit(ctx context.Context, input wire.CommitRequest) (wire.CommitResult, error) {
 	var output wire.CommitResult
-	if err := input.Validate(); err != nil {
+	if err := wirecheck.Commit(input); err != nil {
 		return output, err
 	}
 	if err := c.call(ctx, "commit", input, &output); err != nil {
@@ -175,7 +176,7 @@ func (c *Client) Commit(ctx context.Context, input wire.CommitRequest) (wire.Com
 // write that follows each expectation.
 func ValidateCommitResult(input wire.CommitRequest, output wire.CommitResult) error {
 	invalid := errors.New("invalid crypto storage commit result")
-	if (input.Result != nil) != (len(output.Result) != 0) || len(output.Result) > wire.MaxResultBytes || len(output.Result) != 0 && !json.Valid(output.Result) {
+	if (input.Result != nil) != (len(output.Result) != 0) || len(output.Result) > wirecheck.MaxResultBytes || len(output.Result) != 0 && !json.Valid(output.Result) {
 		return invalid
 	}
 	if output.Cached {
@@ -204,11 +205,11 @@ func ValidateCommitResult(input wire.CommitRequest, output wire.CommitResult) er
 
 func (c *Client) LookupResult(ctx context.Context, input wire.LookupResultRequest) (wire.OperationResult, error) {
 	var output wire.OperationResult
-	if err := input.Validate(); err != nil {
+	if err := wirecheck.LookupResult(input); err != nil {
 		return output, err
 	}
 	err := c.call(ctx, "get_result", input, &output)
-	if err == nil && (output.StateKey != input.StateKey || output.RequestID != input.RequestID || output.InputDigest != input.InputDigest || output.Revision < 1 || len(output.Result) == 0 || len(output.Result) > wire.MaxResultBytes || !json.Valid(output.Result)) {
+	if err == nil && (output.StateKey != input.StateKey || output.RequestID != input.RequestID || output.InputDigest != input.InputDigest || output.Revision < 1 || len(output.Result) == 0 || len(output.Result) > wirecheck.MaxResultBytes || !json.Valid(output.Result)) {
 		err = errors.New("mismatched crypto storage operation result")
 	}
 	return output, err
