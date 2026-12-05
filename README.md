@@ -24,9 +24,9 @@ Provider-specific behavior belongs behind `internal/provider`, rather than in th
 - Mythic's generic crypto-provider API v1 on `crypto-shim`, using plain JSON RPC and ordinary Mythic authorization-context headers, with the storage RPC's atomic multi-row `commit`.
 - Mythic `crypto-shim` with request-scoped container identity. Storage uses Mythic's standard serial RPC dispatch.
 - MythicContainer's [`crypto-provider` branch](https://github.com/0xd6cb6d73/MythicContainer/tree/crypto-provider) at `4cc80093d035e227e1345c6ab41da5733606ae6e`, which adds the external crypto provider message types to the [`Mythic-v4.0.0` branch](https://github.com/MythicMeta/MythicContainer/tree/Mythic-v4.0.0); consuming-container wire version `v1.5.0`.
-- Beaconcrypt `v0.7.4`, Go module `github.com/0xd6cb6d73/beaconcrypt/go` at tag commit `89b717efccea8dd0da07b5a244e69ef5652a6b7d`, pinned in `go.mod` and the matching native archive.
+- Beaconcrypt `v0.7.6`, Go module `github.com/0xd6cb6d73/beaconcrypt/go` at tag commit `f5ef4099a0201c5086b07006aaa34bbeeac8c27f`, pinned in `go.mod` and the matching native archive.
 
-Beaconcrypt v0.7.4 provides the Go binding at the `/go` module path and requires a server ML-DSA-65 signature on registration responses. Registration uses CBOR wire version 3 and data frames use wire version 1. This provider uses the library's per-peer row storage (`RowServer`), whose rows use format version 2, with the native CGO backend and verified Linux release archives.
+Beaconcrypt v0.7.6 provides the Go binding at the `/go` module path and requires a server ML-DSA-65 signature on registration responses. Registration uses CBOR wire version 3 and data frames use wire version 1. This provider uses the library's per-peer row storage (`RowServer`), whose rows use format version 2, with the native CGO backend and verified Linux release archives.
 
 Mythic carries opaque provider bytes through its generic API, framing, and storage schema. The provider admits Beaconcrypt's fixed, inclusive 32 MiB limit on complete encoded frames. Application data must leave room for authentication and CBOR framing; the native library rejects an oversized outgoing frame before advancing its ratchet.
 
@@ -119,7 +119,7 @@ The test environment needs a writable `/build`, matching Poseidon's normal
 builder. Full setup, installed-stack commands, and evidence/cleanup behavior are
 documented with the suites.
 
-## Persistence with Beaconcrypt v0.7.4
+## Persistence with Beaconcrypt v0.7.6
 
 The provider uses Beaconcrypt's `RowServer`, which keeps one row per peer plus a few shared rows, and stores those rows in Mythic through the storage RPC (`load`, `commit`, `get_result`). Each message reads and writes only its own peer's row, so its storage cost does not grow with the number of sessions.
 

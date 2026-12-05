@@ -6,7 +6,7 @@ this provider's `main` branch. The Mythic server also uses its `crypto-shim` bra
 The Poseidon integration targets Mythic 4.0 beta with the generic crypto provider
 extension from Mythic's `crypto-shim` branch. It adds an opt-in Beaconcrypt client to
 Poseidon; AES builds keep their normal configuration.
-The provider and integration-test client use Beaconcrypt v0.7.4 from the
+The provider and integration-test client use Beaconcrypt v0.7.6 from the
 `github.com/0xd6cb6d73/beaconcrypt/go` module. The external Poseidon checkout must
 pin the same module path at v0.7.x for both client backends and read version 2 build
 material, passing `server_mldsa_public_key` to `NewBeacon`. The WASM backend's
@@ -74,7 +74,7 @@ for bundle configuration and release availability. Other targets,
 transports, and multiple C2 profiles are rejected by this integration; these restrictions do not
 apply to AES builds.
 
-The v0.7.4 macOS native archives target macOS 10.12 on Intel and 11.0 on Apple
+The v0.7.6 macOS native archives target macOS 10.12 on Intel and 11.0 on Apple
 Silicon, within osxcross's default deployment target, so the builder uses
 Poseidon's normal osxcross compilers and deployment target. For native-backend
 macOS builds, it stages a private copy of the pinned Go module with the selected

@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	UpstreamCommit  = "89b717efccea8dd0da07b5a244e69ef5652a6b7d"
-	UpstreamVersion = "0.7.4"
+	UpstreamCommit  = "f5ef4099a0201c5086b07006aaa34bbeeac8c27f"
+	UpstreamVersion = "0.7.6"
 )
 
 type Factory struct{}
