@@ -55,9 +55,11 @@ type Decision struct {
 	Data     []byte
 }
 
-// Server is one lineage's row server. Transaction commits the callback's rows
-// and native step together and returns the callback's output only after that
-// commit. RegistrationTransaction commits acceptance and completion separately.
+// Server is a row server of one lineage. Several servers of one lineage may
+// run at once, each over a store of its own on the same rows. Transaction
+// commits the callback's rows and native step together and returns the
+// callback's output only after that commit. RegistrationTransaction commits
+// acceptance and completion separately.
 type Server interface {
 	IdentityPK() ([]byte, error)
 	MLDSAPublicKey() ([]byte, error)

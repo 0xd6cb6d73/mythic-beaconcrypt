@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 
 	beaconcrypt "github.com/0xd6cb6d73/beaconcrypt/go"
@@ -198,6 +200,84 @@ func TestRowEngineProtocolAndRestart(t *testing.T) {
 		t.Fatal("rejection consumed the valid frame")
 	}
 	nativeSeal(t, restarted, second, secondSession, "after restart")
+}
+
+// Sessions of one operation exchange messages at once, each request on a row
+// server of its own over the same rows, while registrations go on beside
+// them. Every frame opens exactly once and every sealed message decrypts.
+func TestRowEngineConcurrentSessionsOfOneOperation(t *testing.T) {
+	store := mythicstore.New()
+	e := newNativeEngine(t, store, engine.Config{})
+	profile := nativePrepare(t, e, 1)
+	const sessions, steps, registrations = 6, 25, 6
+	clients := make([]*beaconcrypt.Beacon, sessions)
+	bindings := make([]wire.Response, sessions)
+	for i := range clients {
+		clients[i], bindings[i] = nativeBegin(t, e, profile)
+	}
+	type registration struct {
+		client  *beaconcrypt.Beacon
+		request wire.Request
+		session wire.Response
+	}
+	pending := make([]registration, registrations)
+	for i := range pending {
+		pending[i].client, pending[i].request = nativeBeginRequest(t, profile)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range pending {
+			pending[i].session = e.Handle(context.Background(), pending[i].request)
+			if !pending[i].session.Success {
+				t.Errorf("registration beside sessions failed: %+v", pending[i].session.Error)
+			}
+		}
+	}()
+	for i, client := range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for step := range steps {
+				text := fmt.Sprintf("%d/%d", i, step)
+				frame, err := client.EncryptToServer([]byte(text))
+				if err != nil {
+					t.Errorf("beacon encrypt: %v", err)
+					return
+				}
+				opened := e.Handle(context.Background(), nativeSessionRequest(wire.Open, bindings[i], frame))
+				if !opened.Success || string(opened.Message) != text {
+					t.Errorf("open %s: %q %+v", text, opened.Message, opened.Error)
+					return
+				}
+				sealed := e.Handle(context.Background(), nativeSessionRequest(wire.Seal, bindings[i], []byte(text)))
+				if !sealed.Success {
+					t.Errorf("seal %s: %+v", text, sealed.Error)
+					return
+				}
+				if plaintext, err := client.DecryptServerMessage(sealed.Message); err != nil || string(plaintext) != text {
+					t.Errorf("beacon decrypt %s: %q %v", text, plaintext, err)
+					return
+				}
+				// A frame already opened is refused when sent again under a
+				// new request.
+				if replay := e.Handle(context.Background(), nativeSessionRequest(wire.Open, bindings[i], frame)); replay.Success {
+					t.Errorf("replayed frame %s opened again", text)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+	for _, r := range pending {
+		completeRegistration(t, r.client, r.request, r.session)
+		nativeOpen(t, e, r.client, r.session, "registered beside sessions")
+		nativeSeal(t, e, r.client, r.session, "tasking")
+	}
 }
 
 // Each open and seal makes one get_result, one load and one commit, and reads

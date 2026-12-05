@@ -394,7 +394,7 @@ func TestStorageUsesTheRequestContext(t *testing.T) {
 func TestAdapterCommitsReadsAsExpectationsAndRefusesUnreadWrites(t *testing.T) {
 	store := mythicstore.New()
 	adapter := newRowAdapter(store, "ns")
-	defer adapter.bind(context.Background())()
+	adapter.bind(context.Background())
 	write := func(read, write []byte) error {
 		if err := adapter.Begin(); err != nil {
 			return err
@@ -724,31 +724,48 @@ func awaitWaiting(t *testing.T, e *Engine, want int) {
 }
 
 // Each waiting request holds a transport worker, so backlogs wait only within
-// MaxWaitingRequests and the excess is refused at once. A request for an
-// operation that is not busy needs no place to wait.
-func TestBusyOperationsWaitOnlyWithinTheirPlaces(t *testing.T) {
+// their places and the excess is refused at once: at most maxWaitingPerLane in
+// one lane, maxWaitingPerOperation in one operation and MaxWaitingRequests in
+// all. A request whose lane is free needs no place to wait, even when every
+// place is taken and other lanes of its operation are busy.
+func TestBusyLanesWaitOnlyWithinTheirPlaces(t *testing.T) {
 	store := mythicstore.New()
 	e := testEngine(t, Config{}, store, &fakeFactory{})
-	// Operations 1, 2 and 3 each run one request that stays inside its first
-	// storage call.
-	holds := []*storageHold{newStorageHold(), newStorageHold(), newStorageHold()}
+	busyLanes := []string{"op1", "1a", "1b", "2a", "2b", "op3"}
+	holds := make([]*storageHold, len(busyLanes))
+	for i := range holds {
+		holds[i] = newStorageHold()
+	}
 	holdInStorage(t, store, holds...)
+	profiles := []wire.Response{prepare(t, e, 1), prepare(t, e, 2)}
+	// Each lane's requests: profiles for operations 1, 3 and 4, and seals for
+	// three sessions of operation 1 and two of operation 2.
+	lanes := map[string]func() wire.Request{}
+	for _, operation := range []int{1, 3, 4} {
+		lanes[fmt.Sprintf("op%d", operation)] = func() wire.Request { return testRequest(wire.PrepareProfile, operation) }
+	}
+	for _, name := range []string{"1a", "1b", "1c", "2a", "2b"} {
+		_, session := begin(t, e, profiles[name[0]-'1'])
+		lanes[name] = func() wire.Request { return sessionRequest(wire.Seal, session, []byte("tasking")) }
+	}
+	// Six lanes each run one request that stays inside its first storage
+	// call: the profile lane and two sessions of operation 1, two sessions of
+	// operation 2 and the profile lane of operation 3.
 	holders := make(chan wire.Response, len(holds))
-	for i, hold := range holds {
-		operation := i + 1
+	for i, name := range busyLanes {
 		go func() {
-			holders <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, hold), testRequest(wire.PrepareProfile, operation))
+			holders <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, holds[i]), lanes[name]())
 		}()
-		<-hold.entered
+		<-holds[i].entered
 	}
 	results := make(chan wire.Response, 2*MaxWaitingRequests)
-	send := func(operation, count int) {
+	send := func(lane string, count int) {
 		for range count {
 			go func() {
 				// BEACONCRYPT_RPC_TIMEOUT's default budget.
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				results <- e.Handle(ctx, testRequest(wire.PrepareProfile, operation))
+				results <- e.Handle(ctx, lanes[lane]())
 			}()
 		}
 	}
@@ -764,25 +781,35 @@ func TestBusyOperationsWaitOnlyWithinTheirPlaces(t *testing.T) {
 		}
 	}
 
-	// Operation 1's backlog takes its own places; the rest is refused.
-	send(1, maxWaitingPerOperation+2)
+	// A backlog in one lane takes that lane's places; the rest is refused.
+	send("op1", maxWaitingPerLane+2)
 	refusedAtOnce(2)
+	awaitWaiting(t, e, maxWaitingPerLane)
+	send("1a", maxWaitingPerLane)
 	awaitWaiting(t, e, maxWaitingPerOperation)
-	// Operation 2's backlog takes the remaining places.
-	send(2, maxWaitingPerOperation)
-	awaitWaiting(t, e, MaxWaitingRequests)
-	// Operation 3 has no waiting request, but no place is free.
-	send(3, 1)
+	// Operation 1 has no place left, though lane 1b has no waiting request.
+	send("1b", 1)
 	refusedAtOnce(1)
-	// An operation that is not busy is served at once.
-	start := time.Now()
-	mustHandle(t, e, testRequest(wire.PrepareProfile, 4))
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("an idle operation waited %s behind busy ones", elapsed)
+	// Other operations take the remaining places.
+	send("2a", maxWaitingPerLane)
+	send("op3", maxWaitingPerLane)
+	awaitWaiting(t, e, MaxWaitingRequests)
+	// Operation 2 and lane 2b have places left, but none is free in all.
+	send("2b", 1)
+	refusedAtOnce(1)
+
+	// Free lanes are served at once: another session of operation 1, whose
+	// profile lane and two other sessions are busy, and an idle operation.
+	for _, name := range []string{"1c", "op4"} {
+		start := time.Now()
+		mustHandle(t, e, lanes[name]())
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("a free lane waited %s behind busy ones", elapsed)
+		}
 	}
 	select {
 	case response := <-results:
-		t.Fatalf("a waiting request finished while its operation was held: %+v", response.Error)
+		t.Fatalf("a waiting request finished while its lane was held: %+v", response.Error)
 	default:
 	}
 
@@ -794,7 +821,7 @@ func TestBusyOperationsWaitOnlyWithinTheirPlaces(t *testing.T) {
 			t.Fatalf("held request failed: %+v", response.Error)
 		}
 	}
-	// Every request that waited is served once its operation is free.
+	// Every request that waited is served once its lane is free.
 	for range MaxWaitingRequests {
 		select {
 		case response := <-results:
@@ -802,10 +829,235 @@ func TestBusyOperationsWaitOnlyWithinTheirPlaces(t *testing.T) {
 				t.Fatalf("waiting request failed: %+v", response.Error)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("a waiting request was not served after its operation became free")
+			t.Fatal("a waiting request was not served after its lane became free")
 		}
 	}
 	awaitWaiting(t, e, 0)
+}
+
+// Requests for different sessions of one operation do not wait for each
+// other. An operation's registrations and profile requests wait for each
+// other, because every registration writes the operation's allocator row, but
+// not for its sessions.
+func TestSessionsRunApartAndRegistrationsInTurn(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	session, registration := newStorageHold(), newStorageHold()
+	holdInStorage(t, store, session, registration)
+	profile := prepare(t, e, testOperation)
+	_, held := begin(t, e, profile)
+	beacon, other := begin(t, e, profile)
+	quickly := func(what string, run func()) {
+		t.Helper()
+		start := time.Now()
+		run()
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("%s waited %s", what, elapsed)
+		}
+	}
+	busy := func(request wire.Request) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		requireFailure(t, e.Handle(ctx, request), "busy", wire.OutcomeUnresolved)
+	}
+
+	// One session's request stays inside its first storage call.
+	sessionDone := make(chan wire.Response, 1)
+	go func() {
+		sessionDone <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, session), sessionRequest(wire.Seal, held, []byte("held")))
+	}()
+	<-session.entered
+	busy(sessionRequest(wire.Seal, held, []byte("queued")))
+	quickly("another session's open", func() { mustHandle(t, e, sessionRequest(wire.Open, other, beacon.frame([]byte("status")))) })
+	quickly("another session's seal", func() { mustHandle(t, e, sessionRequest(wire.Seal, other, []byte("tasking"))) })
+	quickly("a registration", func() { begin(t, e, profile) })
+	quickly("a profile", func() { prepare(t, e, testOperation) })
+
+	// A registration stays inside its first storage call.
+	registrationDone := make(chan wire.Response, 1)
+	go func() {
+		registrationDone <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, registration), beginRequest(profile, newFakeBeacon()))
+	}()
+	<-registration.entered
+	queued := beginRequest(profile, newFakeBeacon())
+	busy(queued)
+	busy(testRequest(wire.PrepareProfile, testOperation))
+	quickly("a session's seal beside a registration", func() { mustHandle(t, e, sessionRequest(wire.Seal, other, []byte("more tasking"))) })
+
+	session.free()
+	registration.free()
+	for _, done := range []chan wire.Response{sessionDone, registrationDone} {
+		if response := <-done; !response.Success {
+			t.Fatalf("held request failed: %+v", response.Error)
+		}
+	}
+	// The refused registration had no effect, so sending it again runs it.
+	mustHandle(t, e, queued)
+}
+
+// A flood of forged frames on one route takes only that session's lane: the
+// operation's other sessions are never refused as busy and lose no message.
+func TestForgedFloodOnOneRouteDoesNotStarveOtherSessions(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	target, flooded := begin(t, e, profile)
+	victim, session := begin(t, e, profile)
+	forged := target.frame([]byte("forged"))
+	forged[len(forged)-1] ^= 1
+	stop := make(chan struct{})
+	var flooders sync.WaitGroup
+	var refused, busy atomic.Int64
+	for range 24 {
+		flooders.Add(1)
+		go func() {
+			defer flooders.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				response := e.Handle(ctx, sessionRequest(wire.Open, flooded, forged))
+				cancel()
+				switch {
+				case response.Success:
+					t.Error("a forged frame was accepted")
+				case response.Error.Code == "busy":
+					busy.Add(1)
+				default:
+					refused.Add(1)
+				}
+			}
+		}()
+	}
+	for i := range 200 {
+		text := fmt.Sprintf("message %d", i)
+		if opened := mustHandle(t, e, sessionRequest(wire.Open, session, victim.frame([]byte(text)))); string(opened.Message) != text {
+			t.Fatalf("open %d returned %q", i, opened.Message)
+		}
+		if sealed := mustHandle(t, e, sessionRequest(wire.Seal, session, []byte(text))); openPayload(t, sealed.Message) != text {
+			t.Fatalf("seal %d lost its plaintext", i)
+		}
+	}
+	close(stop)
+	flooders.Wait()
+	if refused.Load() == 0 {
+		t.Fatal("the flood never reached its session")
+	}
+	t.Logf("flood: %d frames rejected, %d refused as busy", refused.Load(), busy.Load())
+	// The flooded session still works.
+	mustHandle(t, e, sessionRequest(wire.Open, flooded, target.frame([]byte("genuine"))))
+}
+
+// Each request runs on a server of its own, opened when no idle one is left.
+// An operation keeps at most maxIdleServers open between requests, and
+// closing the engine closes them all.
+func TestServersArePooledPerOperationAndClosedWithTheEngine(t *testing.T) {
+	store, factory := mythicstore.New(), &fakeFactory{}
+	e := testEngine(t, Config{}, store, factory)
+	profile := prepare(t, e, testOperation)
+	sessions := make([]wire.Response, maxIdleServers+3)
+	for i := range sessions {
+		_, sessions[i] = begin(t, e, profile)
+	}
+	if live := factory.liveServers(); live != 1 {
+		t.Fatalf("%d servers open after requests in turn, want 1", live)
+	}
+	holds := make([]*storageHold, len(sessions))
+	for i := range holds {
+		holds[i] = newStorageHold()
+	}
+	holdInStorage(t, store, holds...)
+	done := make(chan wire.Response, len(sessions))
+	for i, session := range sessions {
+		go func() {
+			done <- e.Handle(context.WithValue(context.Background(), storageHoldKey{}, holds[i]), sessionRequest(wire.Seal, session, []byte("tasking")))
+		}()
+		<-holds[i].entered
+	}
+	for _, hold := range holds {
+		hold.free()
+	}
+	for range sessions {
+		if response := <-done; !response.Success {
+			t.Fatalf("concurrent seal failed: %+v", response.Error)
+		}
+	}
+	// More servers ran at once than stay open.
+	if live := factory.liveServers(); live != maxIdleServers {
+		t.Fatalf("%d servers stay open, want %d", live, maxIdleServers)
+	}
+	mustHandle(t, e, sessionRequest(wire.Seal, sessions[0], []byte("on an idle server")))
+	if live := factory.liveServers(); live != maxIdleServers {
+		t.Fatalf("a request on an idle server left %d servers open", live)
+	}
+	e.Close()
+	if live := factory.liveServers(); live != 0 {
+		t.Fatalf("%d servers open after Close", live)
+	}
+}
+
+// Sessions of one operation exchange messages at once while registrations go
+// on beside them; every step succeeds exactly once, with no storage conflict.
+func TestConcurrentSessionsAndRegistrationsOfOneOperation(t *testing.T) {
+	store := mythicstore.New()
+	e := testEngine(t, Config{}, store, &fakeFactory{})
+	profile := prepare(t, e, testOperation)
+	const sessions, steps, registrations = 12, 40, 20
+	type peer struct {
+		beacon  *fakeBeacon
+		session wire.Response
+	}
+	peers := make([]peer, sessions)
+	for i := range peers {
+		peers[i].beacon, peers[i].session = begin(t, e, profile)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range registrations {
+			if response := e.Handle(context.Background(), beginRequest(profile, newFakeBeacon())); !response.Success {
+				t.Errorf("registration beside sessions failed: %+v", response.Error)
+				return
+			}
+		}
+	}()
+	for worker, p := range peers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range steps {
+				text := fmt.Sprintf("%d/%d", worker, i)
+				opened := e.Handle(context.Background(), sessionRequest(wire.Open, p.session, p.beacon.frame([]byte(text))))
+				if !opened.Success || string(opened.Message) != text {
+					t.Errorf("open %s: %q %+v", text, opened.Message, opened.Error)
+					return
+				}
+				sealed := e.Handle(context.Background(), sessionRequest(wire.Seal, p.session, []byte(text)))
+				if frame, ok := parseFakeFrame(sealed.Message, "FS"); !sealed.Success || !ok || string(frame.payload) != text {
+					t.Errorf("seal %s: %+v", text, sealed.Error)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	// The identity, the allocator, and per registration a replay marker and a
+	// peer row.
+	if rows := len(store.Rows("beaconcrypt")); rows != 2+2*(sessions+registrations) {
+		t.Fatalf("%d rows after %d registrations", rows, sessions+registrations)
+	}
+	// The registration reply was each session's first message from the server.
+	for _, p := range peers {
+		var state struct{ Sent, Received uint64 }
+		if err := json.Unmarshal(store.Rows("beaconcrypt")[p.session.StateID].StateBlob, &state); err != nil || state.Sent != 1+steps || state.Received != steps {
+			t.Fatalf("session %s state %+v (%v)", p.session.SessionRef, state, err)
+		}
+	}
 }
 
 // Mythic validates a request's authorization context only through the
@@ -861,9 +1113,9 @@ func TestStorageAuthorizesEveryRequestAndRefusedRequestsLeaveNothing(t *testing.
 	}
 }
 
-// A request that leaves an operation must not remove its entry while another
-// request waits for it: that request would then run beside a third one that
-// found a new entry with a free gate.
+// A request that leaves a lane must not remove the lane or its operation's
+// entry while another request waits in it: that request would then run beside
+// a third one that found a new lane with a free gate.
 func TestOperationEntryOutlivesRequestsWaitingForIt(t *testing.T) {
 	store := mythicstore.New()
 	e := testEngine(t, Config{}, store, &fakeFactory{})

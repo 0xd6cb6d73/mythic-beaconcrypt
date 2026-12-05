@@ -41,7 +41,7 @@ const (
 	// pair at build time.
 	materialVersion = 2
 	// admissionShare is the part of a request's time budget it may spend
-	// waiting for its operation. The rest is kept for the request's own
+	// waiting for its lane. The rest is kept for the request's own
 	// storage calls and native step.
 	admissionShare = 2
 	// maxAdmissionWait caps that wait. Mythic waits 10 seconds for each reply
@@ -54,9 +54,20 @@ const (
 	// every worker, and a request for an operation that is not busy is served
 	// at once.
 	MaxWaitingRequests = 16
-	// maxWaitingPerOperation bounds the requests waiting for one operation,
-	// so a single backlog takes at most half of the places to wait.
+	// maxWaitingPerOperation bounds the requests waiting in one operation, so
+	// one operation's backlogs take at most half of the places to wait.
 	maxWaitingPerOperation = MaxWaitingRequests / 2
+	// maxWaitingPerLane bounds the requests waiting in one lane, so a backlog
+	// on one session, such as a flood of frames sent to one route, takes at
+	// most half of its operation's places.
+	maxWaitingPerLane = maxWaitingPerOperation / 2
+	// maxIdleServers bounds the row servers an operation keeps open between
+	// requests. When more requests run at once, each extra one opens a server,
+	// which costs a load of the identity row, and closes it afterwards.
+	maxIdleServers = 8
+	// operationLane is the lane of an operation's profile and registration
+	// requests.
+	operationLane = "operation"
 )
 
 // errRejected aborts a transaction whose request the engine refuses; the
@@ -70,14 +81,23 @@ func SupportedSchemes() []string { return []string{Scheme} }
 
 func isBeaconcryptScheme(scheme string) bool { return scheme == Scheme }
 
-// Engine serves every Mythic operation from its own Beaconcrypt row server.
-// An operation's rows are found again after a restart from its lineage, which
-// derives from the namespace, the server key ID and the operation ID; there is
-// no index record. Requests within an operation run one at a time and wait
-// for each other only within their admission budget (see admit); operations
-// run independently. Callers must check that a request's authorization
-// context is the one its delivery carries; Mythic validates that context when
-// a storage call presents it, and every successful request makes one.
+// Engine serves every Mythic operation from Beaconcrypt row servers of its
+// own. An operation's rows are found again after a restart from its lineage,
+// which derives from the namespace, the server key ID and the operation ID;
+// there is no index record.
+//
+// Each request runs in a lane (see laneKey): the requests for one session
+// share a lane, and an operation's profile and registration requests share
+// another. Requests in one lane run one at a time and wait for each other only
+// within their admission budget (see admit). Lanes run independently, each
+// request on a row server that no other request uses meanwhile (see acquire),
+// so a backlog on one session does not hold up the operation's other
+// sessions. Storage commits still check every row a step read, so lanes order
+// work but correctness never depends on them.
+//
+// Callers must check that a request's authorization context is the one its
+// delivery carries; Mythic validates that context when a storage call presents
+// it, and every successful request makes one.
 type Engine struct {
 	mu         sync.Mutex
 	config     Config
@@ -85,21 +105,42 @@ type Engine struct {
 	store      Store
 	operations map[int]*operation
 	closed     bool
-	// waiting counts the requests waiting for any operation.
+	// waiting counts the requests waiting in any lane.
+	waiting int
+	// active counts the requests inside the engine, which Close waits for.
+	active sync.WaitGroup
+}
+
+// operation is the entry of one operation. Engine.mu guards its counters, its
+// lanes and its idle servers.
+type operation struct {
+	id      int
+	lineage [32]byte
+	// refs counts the requests inside the operation, and waiting those of
+	// them waiting in one of its lanes.
+	refs    int
+	waiting int
+	lanes   map[string]*lane
+	// idle holds open servers that no request is using.
+	idle []*worker
+}
+
+// lane orders the requests whose storage steps would conflict.
+type lane struct {
+	key string
+	// gate holds one token while a request runs in the lane.
+	gate chan struct{}
+	// refs counts the requests running or waiting in the lane, and waiting
+	// those waiting.
+	refs    int
 	waiting int
 }
 
-type operation struct {
-	// gate holds one token while a request owns the operation.
-	gate chan struct{}
-	// waiting counts the requests waiting for the gate, and refs the requests
-	// holding or waiting for it. Engine.mu guards both.
-	waiting    int
-	refs       int
-	id         int
-	lineage    [32]byte
-	rows       *rowAdapter
+// worker is an open row server with the storage adapter it alone uses. One
+// request at a time holds it, so the server's calls never overlap.
+type worker struct {
 	server     Server
+	rows       *rowAdapter
 	identityID string
 	identityPK []byte
 	mldsaPK    []byte
@@ -157,33 +198,60 @@ func failure(request wire.Request, code, message, outcome string) wire.Response 
 	return response
 }
 
-// enter returns the operation's entry for one request, adding it if needed.
-// The entry stays while any request holds or waits for it, and after that only
-// if its server is open. A request that opened nothing, for example because
-// storage refused its authorization context, leaves nothing behind.
-func (e *Engine) enter(id int) *operation {
+// laneKey names the lane of a request. A message step reads and writes only
+// the session row its request names, so steps for different rows never
+// conflict and run in separate lanes. Every registration writes the
+// operation's allocator row, and a profile request may create the identity
+// row that registrations read, so these share the operation's lane:
+// registrations that ran at once would conflict in storage, and the agents
+// would have to register again.
+func laneKey(request wire.Request) string {
+	if request.Method == wire.Open || request.Method == wire.Seal {
+		return "row:" + request.StateID
+	}
+	return operationLane
+}
+
+// enter returns the operation's entry and the lane of one request, adding
+// them if needed. A lane stays while any request runs or waits in it. An
+// operation entry stays while any request is inside it, and after that only
+// if it keeps an open server. A request that opened nothing, for example
+// because storage refused its authorization context, leaves nothing behind.
+func (e *Engine) enter(id int, key string) (*operation, *lane) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
-		return nil
+		return nil, nil
 	}
 	op := e.operations[id]
 	if op == nil {
-		op = &operation{gate: make(chan struct{}, 1), id: id, lineage: Lineage(e.config.Namespace, e.config.ServerKID, id), rows: newRowAdapter(e.store, e.config.Namespace)}
+		op = &operation{id: id, lineage: Lineage(e.config.Namespace, e.config.ServerKID, id), lanes: map[string]*lane{}}
 		e.operations[id] = op
 	}
+	ln := op.lanes[key]
+	if ln == nil {
+		ln = &lane{key: key, gate: make(chan struct{}, 1)}
+		op.lanes[key] = ln
+	}
 	op.refs++
-	return op
+	ln.refs++
+	e.active.Add(1)
+	return op, ln
 }
 
-// leave ends a request's use of op, after it released the gate.
-func (e *Engine) leave(op *operation) {
+// leave ends a request's use of op and ln, after it released the lane and
+// returned its server.
+func (e *Engine) leave(op *operation, ln *lane) {
+	defer e.active.Done()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	op.refs--
-	// With no request left, none holds the gate and op.server is not
-	// changing. Once the engine is closed, Close owns the servers.
-	if !e.closed && op.refs == 0 && op.server == nil {
+	ln.refs--
+	if ln.refs == 0 {
+		delete(op.lanes, ln.key)
+	}
+	// Once the engine is closed, Close owns the idle servers.
+	if !e.closed && op.refs == 0 && len(op.idle) == 0 {
 		delete(e.operations, op.id)
 	}
 }
@@ -210,18 +278,17 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 			return failure(request, "invalid_input", "unsupported profile configuration", wire.OutcomeRejected)
 		}
 	}
-	op := e.enter(request.OperationScopeID)
+	op, ln := e.enter(request.OperationScopeID, laneKey(request))
 	if op == nil {
 		return failure(request, "owner_unavailable", "provider is closed", wire.OutcomeUnresolved)
 	}
-	defer e.leave(op)
-	if !e.admit(ctx, op) {
+	defer e.leave(op, ln)
+	if !e.admit(ctx, op, ln) {
 		// Nothing ran, but the condition is transient: Mythic keeps a reply it
 		// could not seal and sends the same request again.
-		return failure(request, "busy", "operation is serving other requests; this request had no effect", wire.OutcomeUnresolved)
+		return failure(request, "busy", "session or operation is serving other requests; this request had no effect", wire.OutcomeUnresolved)
 	}
-	defer op.release()
-	defer op.rows.bind(ctx)()
+	defer ln.release()
 	switch request.Method {
 	case wire.PrepareProfile:
 		return e.prepareProfile(ctx, op, request)
@@ -233,15 +300,16 @@ func (e *Engine) Handle(ctx context.Context, request wire.Request) wire.Response
 	return failure(request, "invalid_input", "unsupported operation", wire.OutcomeRejected)
 }
 
-// admit takes the operation for one request. A request takes a free
-// operation at once. For a busy one it waits, if one of the places to wait is
-// free (see MaxWaitingRequests), and is refused at once otherwise. A request
-// with a deadline waits for at most 1/admissionShare of the time it has left
-// on arrival, and never more than maxAdmissionWait, and is refused after
-// that. An admitted request therefore keeps the rest of its budget for its own
-// work: one that started its storage calls with almost no time left would run
-// into the transport's timeout, which ends the process for every operation.
-func (e *Engine) admit(ctx context.Context, op *operation) bool {
+// admit takes the request's lane. A request takes a free lane at once. For a
+// busy one it waits, if one of the places to wait is free (see
+// MaxWaitingRequests, maxWaitingPerOperation and maxWaitingPerLane), and is
+// refused at once otherwise. A request with a deadline waits for at most
+// 1/admissionShare of the time it has left on arrival, and never more than
+// maxAdmissionWait, and is refused after that. An admitted request therefore
+// keeps the rest of its budget for its own work: one that started its storage
+// calls with almost no time left would run into the transport's timeout,
+// which ends the process for every operation.
+func (e *Engine) admit(ctx context.Context, op *operation, ln *lane) bool {
 	wait := ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
@@ -252,16 +320,16 @@ func (e *Engine) admit(ctx context.Context, op *operation) bool {
 		return false
 	}
 	select {
-	case op.gate <- struct{}{}:
+	case ln.gate <- struct{}{}:
 		return true
 	default:
 	}
-	if !e.startWaiting(op) {
+	if !e.startWaiting(op, ln) {
 		return false
 	}
-	defer e.stopWaiting(op)
+	defer e.stopWaiting(op, ln)
 	select {
-	case op.gate <- struct{}{}:
+	case ln.gate <- struct{}{}:
 		return true
 	case <-wait.Done():
 		return false
@@ -269,85 +337,123 @@ func (e *Engine) admit(ctx context.Context, op *operation) bool {
 }
 
 // admissionWait is how long a request with remaining time left may wait for
-// its operation.
+// its lane.
 func admissionWait(remaining time.Duration) time.Duration {
 	return min(remaining/admissionShare, maxAdmissionWait)
 }
 
-// startWaiting takes a place to wait for op, if one is free.
-func (e *Engine) startWaiting(op *operation) bool {
+// startWaiting takes a place to wait in ln, if one is free.
+func (e *Engine) startWaiting(op *operation, ln *lane) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.waiting >= MaxWaitingRequests || op.waiting >= maxWaitingPerOperation {
+	if e.waiting >= MaxWaitingRequests || op.waiting >= maxWaitingPerOperation || ln.waiting >= maxWaitingPerLane {
 		return false
 	}
 	e.waiting++
 	op.waiting++
+	ln.waiting++
 	return true
 }
 
-func (e *Engine) stopWaiting(op *operation) {
+func (e *Engine) stopWaiting(op *operation, ln *lane) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.waiting--
 	op.waiting--
+	ln.waiting--
 }
 
-func (op *operation) release() { <-op.gate }
+func (ln *lane) release() { <-ln.gate }
 
-// ensure opens the operation's server, creating its identity only when create
-// is set. Opening reads exactly the identity row, which identifies it.
-func (e *Engine) ensure(op *operation, create bool) error {
-	if op.server != nil {
-		return nil
+// acquire gives a request a server that no other request uses until release
+// returns it: an idle one, or one it opens, creating the operation's identity
+// only when create is set. reused reports an idle server, whose opening made
+// no storage call for this request. Storage calls of the server use ctx.
+func (e *Engine) acquire(ctx context.Context, op *operation, create bool) (w *worker, reused bool, err error) {
+	e.mu.Lock()
+	if n := len(op.idle); n > 0 {
+		w, op.idle = op.idle[n-1], op.idle[:n-1]
 	}
-	server, err := e.factory.Open(op.rows, op.lineage)
-	identity := op.rows.readIDs()
-	if errors.Is(err, ErrMissingIdentity) && len(identity) == 1 && len(op.rows.absentReads()) == 1 {
+	e.mu.Unlock()
+	if w != nil {
+		w.rows.bind(ctx)
+		return w, true, nil
+	}
+	rows := newRowAdapter(e.store, e.config.Namespace)
+	rows.bind(ctx)
+	w, err = e.open(op, rows, create)
+	if err != nil {
+		return nil, false, err
+	}
+	return w, false, nil
+}
+
+// release returns a server that acquire gave, keeping it open for later
+// requests unless the engine is closed or enough servers are idle.
+func (e *Engine) release(op *operation, w *worker) {
+	w.rows.unbind()
+	e.mu.Lock()
+	keep := !e.closed && len(op.idle) < maxIdleServers
+	if keep {
+		op.idle = append(op.idle, w)
+	}
+	e.mu.Unlock()
+	if !keep {
+		w.server.Close()
+	}
+}
+
+// open opens a server of the operation over rows, creating its identity only
+// when create is set. Opening reads exactly the identity row, which
+// identifies it.
+func (e *Engine) open(op *operation, rows *rowAdapter, create bool) (*worker, error) {
+	server, err := e.factory.Open(rows, op.lineage)
+	identity := rows.readIDs()
+	if errors.Is(err, ErrMissingIdentity) && len(identity) == 1 && len(rows.absentReads()) == 1 {
 		if !create {
-			return errNotProvisioned
+			return nil, errNotProvisioned
 		}
-		op.rows.createOnly = true
-		server, err = e.factory.Create(e.config.ServerKID, op.rows, op.lineage)
-		op.rows.createOnly = false
+		rows.createOnly = true
+		server, err = e.factory.Create(e.config.ServerKID, rows, op.lineage)
+		rows.createOnly = false
 		if err != nil {
-			// Another worker may have created the identity first.
-			server, err = e.factory.Open(op.rows, op.lineage)
-			identity = op.rows.readIDs()
+			// Another request or provider may have created the identity first.
+			server, err = e.factory.Open(rows, op.lineage)
+			identity = rows.readIDs()
 		}
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(identity) != 1 {
 		server.Close()
-		return errors.New("opening the server did not read exactly its identity row")
+		return nil, errors.New("opening the server did not read exactly its identity row")
 	}
 	publicKey, err := server.IdentityPK()
 	if err != nil || len(publicKey) == 0 {
 		server.Close()
-		return errors.New("cannot obtain server identity")
+		return nil, errors.New("cannot obtain server identity")
 	}
 	mldsaKey, err := server.MLDSAPublicKey()
 	if err != nil || len(mldsaKey) == 0 {
 		server.Close()
-		return errors.New("cannot obtain server ML-DSA key")
+		return nil, errors.New("cannot obtain server ML-DSA key")
 	}
-	op.server, op.identityID, op.identityPK, op.mldsaPK = server, identity[0], publicKey, mldsaKey
-	return nil
+	return &worker{server: server, rows: rows, identityID: identity[0], identityPK: publicKey, mldsaPK: mldsaKey}, nil
 }
 
 // prepareProfile returns the same material for every profile of an operation,
-// so it keeps no record and saves no result. Opening the server reads its
-// identity row; an open server needs no storage, so the row is loaded anyway,
+// so it keeps no record and saves no result. Opening a server reads its
+// identity row; an idle server needs no storage, so the row is loaded anyway,
 // because Mythic authorizes a request only through its storage calls.
 func (e *Engine) prepareProfile(ctx context.Context, op *operation, request wire.Request) wire.Response {
-	opened := op.server != nil
-	if err := e.ensure(op, true); err != nil {
+	w, reused, err := e.acquire(ctx, op, true)
+	if err != nil {
 		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
 	}
-	if opened {
-		if _, err := e.store.Load(ctx, wire.StateKey{Namespace: e.config.Namespace, StateID: op.identityID}); err != nil {
+	defer e.release(op, w)
+	if reused {
+		if _, err := e.store.Load(ctx, wire.StateKey{Namespace: e.config.Namespace, StateID: w.identityID}); err != nil {
 			return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
 		}
 	}
@@ -358,9 +464,9 @@ func (e *Engine) prepareProfile(ctx context.Context, op *operation, request wire
 		ServerKID            string `json:"server_kid"`
 		ServerPublicKey      []byte `json:"server_public_key"`
 		ServerMLDSAPublicKey []byte `json:"server_mldsa_public_key"`
-	}{materialVersion, strconv.FormatUint(e.config.ServerKID, 10), op.identityPK, op.mldsaPK})
+	}{materialVersion, strconv.FormatUint(e.config.ServerKID, 10), w.identityPK, w.mldsaPK})
 	response := reply(request)
-	response.ProfileRef, response.Namespace, response.StateID = profileRef(op.id), e.config.Namespace, op.identityID
+	response.ProfileRef, response.Namespace, response.StateID = profileRef(op.id), e.config.Namespace, w.identityID
 	// Builders read this material from agent_config; the API has no other
 	// field for it.
 	response.AgentConfig = material
@@ -410,8 +516,8 @@ func definite(err error) bool {
 // saved wins over the call's own output. An uncertain commit is reconciled
 // through get_result. retry reports a commit that found a row changed by
 // another writer; nothing was applied and the step can run again.
-func (e *Engine) settle(ctx context.Context, op *operation, request wire.Request, digest, resultRow string, output []byte, err error) (response wire.Response, retry bool) {
-	outcome := op.rows.outcome
+func (e *Engine) settle(ctx context.Context, w *worker, request wire.Request, digest, resultRow string, output []byte, err error) (response wire.Response, retry bool) {
+	outcome := w.rows.outcome
 	switch {
 	case outcome.cached != nil:
 		return restoreResponse(request, outcome.cached), false
@@ -454,13 +560,15 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 	if err != nil || len(registration) == 0 {
 		return failure(request, "invalid_input", "invalid registration encoding", wire.OutcomeRejected)
 	}
-	if err := e.ensure(op, false); err != nil {
+	w, _, err := e.acquire(ctx, op, false)
+	if err != nil {
 		if errors.Is(err, errNotProvisioned) {
 			return failure(request, "unavailable_profile", "operation has no prepared profile", wire.OutcomeRejected)
 		}
 		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
 	}
-	if request.StateID != "" && request.StateID != op.identityID {
+	defer e.release(op, w)
+	if request.StateID != "" && request.StateID != w.identityID {
 		return failure(request, "unavailable_profile", "profile state does not belong to this operation", wire.OutcomeRejected)
 	}
 	digest, err := requestDigest(request)
@@ -469,7 +577,7 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 	}
 	// The result is saved against the identity row, which exists before any
 	// registration.
-	if saved := e.savedResult(ctx, op.identityID, request, digest); saved != nil {
+	if saved := e.savedResult(ctx, w.identityID, request, digest); saved != nil {
 		return *saved
 	}
 	initial, _ := json.Marshal(struct {
@@ -480,7 +588,7 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 	}{"staging", "success", request.NextUUID, staging.SessionID})
 	var refused, malformed, completing bool
 	var problem string
-	output, err := op.server.RegistrationTransaction(func(session Session) (Decision, error) {
+	output, err := w.server.RegistrationTransaction(func(session Session) (Decision, error) {
 		accepted, err := session.AcceptRegistration(registration)
 		if errors.Is(err, ErrInvalidRegistration) {
 			malformed = true
@@ -509,7 +617,7 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 		}
 		// Completion reads the allocator and the new peer's row, which must be
 		// absent. That row is the session's state.
-		created := op.rows.absentReads()
+		created := w.rows.absentReads()
 		if len(created) != 1 {
 			problem = "registration did not create exactly one peer row"
 			return nil, errRejected
@@ -528,7 +636,7 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 			problem = "registration result cannot be saved"
 			return nil, errRejected
 		}
-		op.rows.attach(wire.ResultRecord{StateID: op.identityID, RequestID: request.RequestID, InputDigest: digest, Result: encoded})
+		w.rows.attach(wire.ResultRecord{StateID: w.identityID, RequestID: request.RequestID, InputDigest: digest, Result: encoded})
 		return encoded, nil
 	})
 	// Apart from a malformed registration, each refusal below follows an
@@ -541,10 +649,10 @@ func (e *Engine) beginSession(ctx context.Context, op *operation, request wire.R
 		return failure(request, "registration_refused", "registration is not authentic or was already accepted; the agent must register again", wire.OutcomeRejected)
 	case problem != "":
 		return failure(request, "native_failure", problem, wire.OutcomeRejected)
-	case completing && err != nil && !op.rows.outcome.sent:
+	case completing && err != nil && !w.rows.outcome.sent:
 		return failure(request, "registration_failed", "registration failed after acceptance; the agent must register again", wire.OutcomeRejected)
 	}
-	response, retry := e.settle(ctx, op, request, digest, op.identityID, output, err)
+	response, retry := e.settle(ctx, w, request, digest, w.identityID, output, err)
 	if retry {
 		// Another writer changed a registration row; this registration's
 		// acceptance may already have consumed it.
@@ -558,12 +666,14 @@ func (e *Engine) message(ctx context.Context, op *operation, request wire.Reques
 	if !ok || !validRowStateID(request.StateID) || request.Namespace != e.config.Namespace || request.ProfileRef != "" && request.ProfileRef != profileRef(op.id) {
 		return failure(request, "unavailable_session", "session reference is not valid for this operation", wire.OutcomeRejected)
 	}
-	if err := e.ensure(op, false); err != nil {
+	w, _, err := e.acquire(ctx, op, false)
+	if err != nil {
 		if errors.Is(err, errNotProvisioned) {
 			return failure(request, "unavailable_session", "operation has no sessions", wire.OutcomeRejected)
 		}
 		return failure(request, "owner_unavailable", "operation server is unavailable", wire.OutcomeUnresolved)
 	}
+	defer e.release(op, w)
 	digest, err := requestDigest(request)
 	if err != nil {
 		return failure(request, "invalid_input", "cannot digest request", wire.OutcomeRejected)
@@ -588,7 +698,7 @@ func (e *Engine) message(ctx context.Context, op *operation, request wire.Reques
 			response := failure(request, code, message, wire.OutcomeRejected)
 			refusal = &response
 		}
-		output, err := op.server.Transaction(func(session Session) ([]byte, error) {
+		output, err := w.server.Transaction(func(session Session) ([]byte, error) {
 			transition, err := native(session)
 			if err != nil {
 				return nil, err
@@ -598,7 +708,7 @@ func (e *Engine) message(ctx context.Context, op *operation, request wire.Reques
 			// state ID of another session, or of another operation's lineage,
 			// fails here and nothing is committed. The library rejects some
 			// input, such as an oversized message, before reading any row.
-			reads := op.rows.readIDs()
+			reads := w.rows.readIDs()
 			if len(reads) > 1 || len(reads) == 1 && reads[0] != request.StateID || len(reads) == 0 && (transition.HasMessage || transition.Changed) {
 				refuse("unavailable_session", "session state does not match its reference")
 				return nil, errRejected
@@ -627,13 +737,13 @@ func (e *Engine) message(ctx context.Context, op *operation, request wire.Reques
 			if err != nil || len(encoded) > wirecheck.MaxResultBytes {
 				return nil, errors.New("operation result cannot be saved")
 			}
-			op.rows.attach(wire.ResultRecord{StateID: request.StateID, RequestID: request.RequestID, InputDigest: digest, Result: encoded})
+			w.rows.attach(wire.ResultRecord{StateID: request.StateID, RequestID: request.RequestID, InputDigest: digest, Result: encoded})
 			return encoded, nil
 		})
 		if refusal != nil {
 			return *refusal
 		}
-		response, retry := e.settle(ctx, op, request, digest, request.StateID, output, err)
+		response, retry := e.settle(ctx, w, request, digest, request.StateID, output, err)
 		if !retry {
 			return response
 		}
@@ -669,6 +779,8 @@ func restoreResponse(request wire.Request, raw json.RawMessage) wire.Response {
 	return response
 }
 
+// Close refuses new requests, waits for the requests inside the engine to
+// finish, and closes every server.
 func (e *Engine) Close() {
 	e.mu.Lock()
 	if e.closed {
@@ -676,17 +788,17 @@ func (e *Engine) Close() {
 		return
 	}
 	e.closed = true
-	operations := make([]*operation, 0, len(e.operations))
+	e.mu.Unlock()
+	// Requests that finish from now on close their servers themselves.
+	e.active.Wait()
+	e.mu.Lock()
+	var idle []*worker
 	for _, op := range e.operations {
-		operations = append(operations, op)
+		idle = append(idle, op.idle...)
+		op.idle = nil
 	}
 	e.mu.Unlock()
-	for _, op := range operations {
-		op.gate <- struct{}{}
-		if op.server != nil {
-			op.server.Close()
-			op.server = nil
-		}
-		op.release()
+	for _, w := range idle {
+		w.server.Close()
 	}
 }

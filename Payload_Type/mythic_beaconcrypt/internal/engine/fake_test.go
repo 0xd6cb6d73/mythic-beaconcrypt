@@ -49,6 +49,8 @@ type fakePeer struct {
 type fakeFactory struct {
 	mu      sync.Mutex
 	created int
+	// live counts the servers created or opened and not yet closed.
+	live int
 	// nativeError fails the next native step after it has read its row.
 	nativeError error
 }
@@ -97,6 +99,7 @@ func (f *fakeFactory) Create(serverKID uint64, store RowStore, lineage [32]byte)
 	}
 	f.mu.Lock()
 	f.created++
+	f.live++
 	f.mu.Unlock()
 	return &fakeServer{factory: f, store: store, lineage: lineage, identity: identity}, nil
 }
@@ -116,7 +119,16 @@ func (f *fakeFactory) Open(store RowStore, lineage [32]byte) (Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	f.mu.Lock()
+	f.live++
+	f.mu.Unlock()
 	return &fakeServer{factory: f, store: store, lineage: lineage, identity: identity}, nil
+}
+
+func (f *fakeFactory) liveServers() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.live
 }
 
 // fakeTransaction runs body between Begin and Commit, rolling back on error.
@@ -150,6 +162,11 @@ func (s *fakeServer) MLDSAPublicKey() ([]byte, error) { return bytes.Clone(s.ide
 func (s *fakeServer) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.closed {
+		s.factory.mu.Lock()
+		s.factory.live--
+		s.factory.mu.Unlock()
+	}
 	s.closed = true
 }
 

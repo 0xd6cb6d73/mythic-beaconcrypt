@@ -59,12 +59,12 @@ type commitOutcome struct {
 }
 
 // rowAdapter implements the library's RowStore over Mythic storage for one
-// operation's server. Each library transaction becomes at most one Mythic
-// commit: every row read becomes an expectation (its revision, or absent), the
+// row server. Each library transaction becomes at most one Mythic commit:
+// every row read becomes an expectation (its revision, or absent), the
 // buffered writes are the commit's writes, and an attached request result is
 // saved in the same commit. A transaction that writes nothing and has no
-// result sends nothing. The operation's lock serializes all calls, and the
-// current request's context is bound for each server call, because storage is
+// result sends nothing. Only the request holding the adapter's server calls
+// it, and that request's context is bound meanwhile, because storage is
 // authorized by that request and the library callbacks take no context.
 type rowAdapter struct {
 	store     Store
@@ -87,11 +87,11 @@ func newRowAdapter(store Store, namespace string) *rowAdapter {
 	return &rowAdapter{store: store, namespace: namespace}
 }
 
-// bind makes ctx the context of storage calls until the returned function runs.
-func (a *rowAdapter) bind(ctx context.Context) func() {
-	a.ctx = ctx
-	return func() { a.ctx = nil }
-}
+// bind makes ctx the context of storage calls until unbind.
+func (a *rowAdapter) bind(ctx context.Context) { a.ctx = ctx }
+
+// unbind refuses storage calls until the next bind.
+func (a *rowAdapter) unbind() { a.ctx = nil }
 
 // Begin starts a transaction. The reads of the previous transaction remain
 // visible through readIDs until then, including after a rollback.
