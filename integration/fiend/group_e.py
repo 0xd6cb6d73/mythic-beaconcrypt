@@ -102,7 +102,8 @@ def e_mythic_authorization_test(context, d):
     # natively in WSL (NAT), that name resolves to the Windows host, so run a committed copy whose Hasura maps it
     # to the host gateway. The repository's test is never edited.
     import shutil, tempfile
-    work = Path(tempfile.mkdtemp(prefix="e03-", dir="/tmp/claude-1000/s/410068816598/scratchpad"))
+    lib.EVIDENCE.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="e03-", dir=lib.EVIDENCE))
     try:
         archive = subprocess.run(f"git -C {shlex.quote(str(lib.MYTHIC_DIR))} archive HEAD mythic-docker/src hasura-docker | tar -x -C {work}",
                                  shell=True, capture_output=True, text=True, timeout=600)
