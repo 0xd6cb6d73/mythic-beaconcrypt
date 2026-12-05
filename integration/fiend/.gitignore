@@ -1,0 +1,5 @@
+__pycache__/
+rawclient/.cache/
+rawclient/bin/
+rawclient/go.mod
+rawclient/go.sum
